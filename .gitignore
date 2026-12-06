@@ -13,5 +13,4 @@ data/*.sqlite-wal
 data/sources/
 data/imports/*
 !data/imports/.gitkeep
-reports/*.md
 !reports/.gitkeep
