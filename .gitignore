@@ -1,0 +1,17 @@
+.env
+config.yaml
+.pytest_cache/
+.benchmarks/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+data/*.sqlite
+data/*.sqlite-shm
+data/*.sqlite-wal
+data/sources/
+data/imports/*
+!data/imports/.gitkeep
+reports/*.md
+!reports/.gitkeep

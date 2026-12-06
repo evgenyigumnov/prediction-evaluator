@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prediction-evaluator"
+version = "0.1.0"
+description = "A local, evidence-based system for collecting and evaluating public forecasts"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6.0", "pypdf>=4.0", "yt-dlp>=2024.10.22"]
+
+[project.scripts]
+predictor = "predictor.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+predictor = ["prompts/*.md"]

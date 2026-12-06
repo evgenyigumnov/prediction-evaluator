@@ -1,0 +1,19 @@
+# Required for forecast extraction and evaluation. Search uses the built-in
+# no-key provider chain; paths and pipeline options use their built-in defaults.
+llm:
+  baseUrl: http://localhost:8000/v1
+  model: qwen4-35b-a3b-130k
+
+search:
+  maxConcurrentRequests: 2
+
+pipeline:
+  scoreSearchWorkers: 6
+  scoreFetchWorkers: 6
+  scoreLlmWorkers: 1
+  maxEvidencePagesPerForecast: 12
+  maxConcurrentRequestsPerDomain: 2
+  maxQueuedIoTasks: 12
+  discoveryWorkers: 4
+  ingestWorkers: 6
+  scoreProgressSeconds: 10
