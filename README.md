@@ -22,7 +22,7 @@ python -m predictor doctor --config config.yaml
 ## Основной запуск
 
 ```powershell
-python -m predictor evaluate --person "Сергей Маратович Гуриев" --years 20 --config config.yaml
+python -m predictor evaluate --person "Наталья Васильевна Зубаревич" --years 20 --config config.yaml
 python -m predictor evaluate --person "Имя Фамилия" --years 8 --as-of 2026-12-05 --config config.yaml
 ```
 
