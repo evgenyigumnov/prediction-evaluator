@@ -377,20 +377,45 @@ def extract_stage(
     overlap = int(settings.get("chunkOverlap", 1_000))
     person_name = connection.execute("SELECT full_name FROM people WHERE id=?", (run["person_id"],)).fetchone()[0]
     accepted = failures = 0
-    for source in rows:
-        result = _extract_source_worker(
-            dict(source), person_name, run["period_start"], run["period_end"],
-            prompt, chunk_size, overlap, client,
-        )
-        try:
-            accepted_count, failure_count = _persist_extraction_result(
-                connection, run, source, prompt_version, client, result,
+    workers = max(1, int(settings.get("extractWorkers", 1)))
+    row_iterator = iter(rows)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="extract-llm") as pool:
+        futures: dict[Future[Any], sqlite3.Row] = {}
+
+        def submit_next() -> bool:
+            try:
+                source = next(row_iterator)
+            except StopIteration:
+                return False
+            future = pool.submit(
+                _extract_source_worker,
+                dict(source), person_name, run["period_start"], run["period_end"],
+                prompt, chunk_size, overlap, client,
             )
-        except (LLMError, ValueError, OSError) as exc:
-            _record_extraction_failure(connection, run, source, prompt_version, client, str(exc))
-            accepted_count, failure_count = 0, 1
-        accepted += accepted_count
-        failures += failure_count
+            futures[future] = source
+            return True
+
+        for _ in range(workers):
+            if not submit_next():
+                break
+        while futures:
+            done, _ = wait(futures, return_when=FIRST_COMPLETED)
+            for future in done:
+                source = futures.pop(future)
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    result = {"outside_period": False, "chunks": [], "error": str(exc)}
+                try:
+                    accepted_count, failure_count = _persist_extraction_result(
+                        connection, run, source, prompt_version, client, result,
+                    )
+                except (LLMError, ValueError, OSError) as exc:
+                    _record_extraction_failure(connection, run, source, prompt_version, client, str(exc))
+                    accepted_count, failure_count = 0, 1
+                accepted += accepted_count
+                failures += failure_count
+                submit_next()
     if finalize:
         remaining = connection.execute(
             "SELECT COUNT(*) FROM run_sources WHERE run_id=? AND status NOT IN ('extracted','outside_period','fetch_failed')",
@@ -430,7 +455,13 @@ def _extract_source_worker(
                 },
                 ensure_ascii=False,
             )
-            response = client.ask_json(prompt, user, _validate_extraction)
+            response = client.ask_json(
+                prompt,
+                user,
+                _validate_extraction,
+                reasoning_effort=client.settings.get("extractReasoningEffort"),
+                chat_template_kwargs=client.settings.get("extractChatTemplateKwargs"),
+            )
             chunks.append(
                 {
                     "chunk_start": chunk_start,
@@ -626,9 +657,9 @@ class StreamingExtractor:
         self.person_name = connection.execute(
             "SELECT full_name FROM people WHERE id=?", (run["person_id"],)
         ).fetchone()[0]
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="extract-llm")
-        self.future: Future[Any] | None = None
-        self.source: dict[str, Any] | None = None
+        self.workers = max(1, int(settings.get("extractWorkers", 1)))
+        self.executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="extract-llm")
+        self.futures: dict[Future[Any], dict[str, Any]] = {}
         self.attempted: set[str] = set()
         self.accepted = 0
         self.failures = 0
@@ -653,34 +684,13 @@ class StreamingExtractor:
         if self.closed:
             return
         self.poll()
-        if self.future:
-            return
-        source = self._next_source()
-        if not source:
-            return
-        self.source = source
-        self.attempted.add(str(source["id"]))
-        if not self.stage_started:
-            mark_stage(self.connection, self.run["id"], "extract", "running")
-            self.stage_started = True
-        self.future = self.executor.submit(
-            _extract_source_worker,
-            source,
-            self.person_name,
-            self.run["period_start"],
-            self.run["period_end"],
-            self.prompt,
-            self.chunk_size,
-            self.overlap,
-            self.client,
-        )
 
     def poll(self) -> None:
-        if self.future and self.future.done():
-            future = self.future
-            source = self.source
-            self.future = None
-            self.source = None
+        if self.closed:
+            return
+        done = [future for future in self.futures if future.done()]
+        for future in done:
+            source = self.futures.pop(future)
             try:
                 result = future.result()
             except Exception as exc:
@@ -699,36 +709,36 @@ class StreamingExtractor:
         self.kick_next()
 
     def kick_next(self) -> None:
-        if self.closed or self.future:
+        if self.closed:
             return
-        source = self._next_source()
-        if not source:
-            return
-        self.source = source
-        self.attempted.add(str(source["id"]))
-        if not self.stage_started:
-            mark_stage(self.connection, self.run["id"], "extract", "running")
-            self.stage_started = True
-        self.future = self.executor.submit(
-            _extract_source_worker,
-            source,
-            self.person_name,
-            self.run["period_start"],
-            self.run["period_end"],
-            self.prompt,
-            self.chunk_size,
-            self.overlap,
-            self.client,
-        )
+        while len(self.futures) < self.workers:
+            source = self._next_source()
+            if not source:
+                return
+            self.attempted.add(str(source["id"]))
+            if not self.stage_started:
+                mark_stage(self.connection, self.run["id"], "extract", "running")
+                self.stage_started = True
+            self.futures[self.executor.submit(
+                _extract_source_worker,
+                source,
+                self.person_name,
+                self.run["period_start"],
+                self.run["period_end"],
+                self.prompt,
+                self.chunk_size,
+                self.overlap,
+                self.client,
+            )] = source
 
     def finish(self) -> tuple[int, int]:
         while True:
             self.poll()
-            if self.future:
-                wait([self.future], timeout=0.2, return_when=FIRST_COMPLETED)
+            if self.futures:
+                wait(list(self.futures), timeout=0.2, return_when=FIRST_COMPLETED)
                 continue
             self.kick_next()
-            if not self.future:
+            if not self.futures:
                 break
         remaining = self.connection.execute(
             "SELECT COUNT(*) FROM run_sources WHERE run_id=? AND status NOT IN ('extracted','outside_period','fetch_failed')",

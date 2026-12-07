@@ -990,16 +990,25 @@ def score_stage(
     connection.commit()
     _record_progress(force=True)
     total_errors = search_errors + fetch_errors + evaluation_errors
-    persisted_errors = connection.execute(
-        """SELECT COUNT(*) FROM score_tasks WHERE run_id=? AND (
-           search_status='partial' OR fetch_status='partial' OR llm_status='failed')""",
+    persisted_error_counts = connection.execute(
+        """SELECT
+           SUM(CASE WHEN search_status='partial' THEN 1 ELSE 0 END) AS search_partial,
+           SUM(CASE WHEN fetch_status='partial' THEN 1 ELSE 0 END) AS fetch_partial,
+           SUM(CASE WHEN llm_status='failed' THEN 1 ELSE 0 END) AS model_failed
+           FROM score_tasks WHERE run_id=?""",
         (run["id"],),
-    ).fetchone()[0]
-    total_errors = max(total_errors, int(persisted_errors or 0))
+    ).fetchone()
+    persisted_search_errors = int(persisted_error_counts["search_partial"] or 0)
+    persisted_fetch_errors = int(persisted_error_counts["fetch_partial"] or 0)
+    persisted_model_errors = int(persisted_error_counts["model_failed"] or 0)
+    persisted_errors = persisted_search_errors + persisted_fetch_errors + persisted_model_errors
+    total_errors = max(total_errors, persisted_errors)
     if total_errors:
         mark_stage(
             connection, run["id"], "score", "partial",
-            f"{search_errors} search, {fetch_errors} fetch and {evaluation_errors} model error(s)",
+            f"{persisted_search_errors} forecast(s) with search errors, "
+            f"{persisted_fetch_errors} forecast(s) with fetch errors, "
+            f"{persisted_model_errors} forecast(s) with model errors",
         )
     else:
         mark_stage(connection, run["id"], "score", "complete")
@@ -1015,7 +1024,8 @@ def metrics_for_run(connection: sqlite3.Connection, run_id: str) -> dict[str, An
     ).fetchone()[0]
     sources = connection.execute(
         """SELECT COUNT(*) AS total,
-           SUM(CASE WHEN rs.status IN ('fetched','extracted','extract_failed','outside_period') THEN 1 ELSE 0 END) AS fetched
+           SUM(CASE WHEN EXISTS (SELECT 1 FROM source_texts st WHERE st.source_id=rs.source_id)
+                    THEN 1 ELSE 0 END) AS fetched
            FROM run_sources rs WHERE rs.run_id=?""",
         (run_id,),
     ).fetchone()
@@ -1120,7 +1130,8 @@ def metrics_for_run(connection: sqlite3.Connection, run_id: str) -> dict[str, An
     by_horizon.sort(key=lambda row: horizon_order[row["horizon"]])
     source_types = [dict(row) for row in connection.execute(
         """SELECT s.source_type, COUNT(*) AS n,
-           SUM(CASE WHEN rs.status IN ('fetched','extracted','extract_failed','outside_period') THEN 1 ELSE 0 END) AS fetched
+           SUM(CASE WHEN EXISTS (SELECT 1 FROM source_texts st WHERE st.source_id=s.id)
+                    THEN 1 ELSE 0 END) AS fetched
            FROM run_sources rs JOIN sources s ON s.id=rs.source_id WHERE rs.run_id=? GROUP BY s.source_type ORDER BY n DESC""",
         (run_id,),
     )]

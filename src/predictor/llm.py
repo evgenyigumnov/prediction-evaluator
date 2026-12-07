@@ -60,7 +60,15 @@ class OpenAICompatibleClient:
     def configured(self) -> bool:
         return bool(self.base_url and self.model)
 
-    def ask_json(self, system: str, user: str, validator=None) -> LLMResponse:
+    def ask_json(
+        self,
+        system: str,
+        user: str,
+        validator=None,
+        *,
+        reasoning_effort: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+    ) -> LLMResponse:
         if not self.configured:
             raise LLMError("LLM is not configured. Set llm.baseUrl and llm.model in config.yaml.")
         if str(self.settings.get("auth", "none")).lower() != "none" and not self.api_key:
@@ -79,6 +87,10 @@ class OpenAICompatibleClient:
                 "temperature": 0,
                 "max_tokens": int(self.settings.get("maxTokens", 8192)),
             }
+            if reasoning_effort:
+                payload["reasoning_effort"] = str(reasoning_effort)
+            if isinstance(chat_template_kwargs, dict) and chat_template_kwargs:
+                payload["chat_template_kwargs"] = chat_template_kwargs
             request = urllib.request.Request(
                 _completion_url(self.base_url),
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),

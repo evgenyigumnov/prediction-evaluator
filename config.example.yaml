@@ -3,6 +3,10 @@
 llm:
   baseUrl: http://localhost:8000/v1
   model: qwen4-35b-a3b-130k
+  # Optional controls forwarded for extraction only to compatible endpoints.
+  # extractReasoningEffort: low
+  # extractChatTemplateKwargs:
+  #   enable_thinking: false
 
 search:
   maxConcurrentRequests: 2
@@ -11,6 +15,7 @@ pipeline:
   scoreSearchWorkers: 6
   scoreFetchWorkers: 6
   scoreLlmWorkers: 1
+  extractWorkers: 1
   maxEvidencePagesPerForecast: 12
   maxConcurrentRequestsPerDomain: 2
   maxQueuedIoTasks: 12
