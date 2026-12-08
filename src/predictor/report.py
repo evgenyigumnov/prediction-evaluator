@@ -10,7 +10,7 @@ from typing import Any
 from .config import AppConfig
 from .db import finish_run, get_run, json_value, mark_stage
 from .normalize import markdown_cell, safe_slug
-from .scoring import effective_status, metrics_for_run
+from .scoring import _deadline_status, effective_status, latest_evaluation_groups, metrics_for_run
 
 
 STATUS_LABELS = {
@@ -20,6 +20,8 @@ STATUS_LABELS = {
     "pending": "Срок не наступил / прогноз открыт",
     "unclear": "Неясно",
     "not_verifiable": "Непроверяемо",
+    "insufficient_evidence": "Недостаточно доказательств",
+    "condition_not_met": "\u0423\u0441\u043b\u043e\u0432\u0438\u0435 \u043d\u0435 \u043d\u0430\u0441\u0442\u0443\u043f\u0438\u043b\u043e",
     "unscored": "Оценка не выполнена",
 }
 
@@ -31,40 +33,43 @@ def _markdown_link(label: str, url: str) -> str:
 
 
 def _run_forecasts(connection: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
+    evaluations_by_root = {
+        str(row["canonical_forecast_id"]): row for row in latest_evaluation_groups(connection, run_id)
+    }
     roots = connection.execute(
         """SELECT DISTINCT f.id, f.canonical_summary, f.subject, f.topic, f.expected_outcome, f.condition,
-           f.deadline FROM forecasts f JOIN forecast_members fm ON fm.forecast_id=f.id
+           f.geography, f.quantitative_parameters, f.horizon, f.deadline, f.deadline_date, f.speech_act FROM forecasts f JOIN forecast_members fm ON fm.forecast_id=f.id
            JOIN forecast_mentions m ON m.id=fm.mention_id WHERE f.id=f.canonical_id AND m.run_id=?
            ORDER BY f.id""",
         (run_id,),
     ).fetchall()
     result: list[dict[str, Any]] = []
+    as_of = connection.execute("SELECT as_of FROM runs WHERE id=?", (run_id,)).fetchone()[0]
     for forecast in roots:
         mentions = connection.execute(
-            """SELECT m.*, s.url, s.title AS source_title, s.author AS source_author,
-               s.published_at, s.published_precision, s.spoken_at, s.spoken_precision
+            """SELECT m.*, g.parent_statement_id, g.parent_quote, g.parent_context,
+               fm.earliest_verified_statement_date, fm.date_precision AS verified_date_precision,
+               fm.date_confidence AS verified_date_confidence, fm.date_evidence AS verified_date_evidence,
+               s.url, s.title AS source_title, s.author AS source_author,
+               s.published_at, s.published_precision, s.spoken_at, s.spoken_precision,
+               s.spoken_date_confidence, s.spoken_date_evidence
                , s.transcript_source
                FROM forecast_members fm JOIN forecast_mentions m ON m.id=fm.mention_id
+               LEFT JOIN forecast_groups g ON g.id=m.group_id
                JOIN sources s ON s.id=m.source_id WHERE fm.forecast_id=? AND m.run_id=?
-               ORDER BY COALESCE(m.forecast_date, s.spoken_at, s.published_at), m.created_at""",
+               ORDER BY CASE WHEN fm.earliest_verified_statement_date IS NULL THEN 1 ELSE 0 END,
+               fm.earliest_verified_statement_date, m.created_at""",
             (forecast["id"], run_id),
         ).fetchall()
         if not mentions:
             continue
-        first = next((row for row in mentions if row["forecast_date"] or row["spoken_at"] or row["published_at"]), mentions[0])
-        first_date = first["forecast_date"] or first["spoken_at"] or first["published_at"]
-        precision = first["date_precision"] if first["forecast_date"] else first["spoken_precision"] if first["spoken_at"] else first["published_precision"]
-        if first["forecast_date"]:
-            first_date_basis = "дата высказывания из текста"
-        elif first["spoken_at"]:
-            first_date_basis = "дата высказывания/записи"
-        elif first["published_at"]:
-            first_date_basis = "дата публикации источника"
-        else:
-            first_date_basis = "неизвестна"
-        evaluation = connection.execute(
-            """SELECT e.* FROM evaluations e JOIN forecasts evaluated ON evaluated.id=e.forecast_id
-               WHERE e.run_id=? AND evaluated.canonical_id=? ORDER BY e.created_at DESC, e.id DESC LIMIT 1""",
+        first = next((row for row in mentions if row["earliest_verified_statement_date"] and row["verified_date_confidence"] >= 0.8), mentions[0])
+        first_date = first["earliest_verified_statement_date"] if first["verified_date_confidence"] >= 0.8 else None
+        precision = first["verified_date_precision"] if first_date else "unknown"
+        first_date_basis = "подтверждённая дата оригинального высказывания" if first_date else "дата высказывания не подтверждена; дата публикации хранится отдельно"
+        evaluation = evaluations_by_root.get(str(forecast["id"]))
+        task = connection.execute(
+            "SELECT verification_status, error FROM score_tasks WHERE run_id=? AND forecast_id=?",
             (run_id, forecast["id"]),
         ).fetchone()
         evidence_rows = []
@@ -74,6 +79,16 @@ def _run_forecasts(connection: sqlite3.Connection, run_id: str) -> list[dict[str
                    WHERE ee.evaluation_id=? OR evidence.evaluation_id=? ORDER BY evidence.published_at, evidence.url""",
                 (evaluation["id"], evaluation["id"]),
             ).fetchall()
+        variant_relations = connection.execute(
+            """SELECT fr.forecast_id, fr.related_forecast_id, fr.rationale,
+               variant.canonical_summary AS variant_summary, original.canonical_summary AS original_summary,
+               variant.canonical_id AS variant_root, original.canonical_id AS original_root
+               FROM forecast_relations fr JOIN forecasts variant ON variant.id=fr.forecast_id
+               JOIN forecasts original ON original.id=fr.related_forecast_id
+               WHERE fr.run_id=? AND (variant.canonical_id=? OR original.canonical_id=?)
+               ORDER BY fr.created_at, fr.id""",
+            (run_id, forecast["id"], forecast["id"]),
+        ).fetchall()
         result.append(
             {
                 "id": forecast["id"],
@@ -82,14 +97,29 @@ def _run_forecasts(connection: sqlite3.Connection, run_id: str) -> list[dict[str
                 "topic": forecast["topic"],
                 "expected_outcome": forecast["expected_outcome"],
                 "condition": forecast["condition"],
+                "speech_act": forecast["speech_act"],
                 "deadline": forecast["deadline"],
+                "deadline_date": forecast["deadline_date"],
+                "geography": forecast["geography"] if "geography" in forecast.keys() else None,
+                "quantitative_parameters": forecast["quantitative_parameters"] if "quantitative_parameters" in forecast.keys() else None,
+                "horizon": forecast["horizon"] if "horizon" in forecast.keys() else None,
                 "mentions": mentions,
                 "first_date": first_date,
                 "first_precision": precision or "unknown",
                 "first_date_basis": first_date_basis,
+                "date_confidence": float(first["verified_date_confidence"] or 0),
+                "date_evidence": first["verified_date_evidence"],
                 "evaluation": evaluation,
+                "evaluation_conflict": bool(evaluation and evaluation.get("status_conflict")),
+                "conflicting_statuses": evaluation.get("conflicting_statuses", []) if evaluation else [],
                 "status": effective_status(connection, evaluation) if evaluation else "unscored",
+                "deadline_status": evaluation["deadline_status"] if evaluation else _deadline_status(forecast, as_of),
+                "condition_status": evaluation["condition_status"] if evaluation else ("unknown" if forecast["condition"] else "not_applicable"),
+                "maturity_status": evaluation["maturity_status"] if evaluation else ("technical_error" if task and task["verification_status"] == "technical_error" else "unscored"),
+                "verification_status": task["verification_status"] if task else "pending",
+                "verification_error": task["error"] if task else None,
                 "evidence": evidence_rows,
+                "variant_relations": variant_relations,
             }
         )
     return result
@@ -123,7 +153,8 @@ def _render(connection: sqlite3.Connection, run: sqlite3.Row, forecasts: list[di
            SUM(llm_queue_wait_seconds) AS llm_queue_wait_seconds,
            SUM(CASE WHEN search_status='partial' THEN 1 ELSE 0 END) AS search_partial,
            SUM(CASE WHEN fetch_status='partial' THEN 1 ELSE 0 END) AS fetch_partial,
-           SUM(CASE WHEN llm_status='failed' THEN 1 ELSE 0 END) AS llm_failed
+           SUM(CASE WHEN llm_status='failed' THEN 1 ELSE 0 END) AS llm_failed,
+           SUM(CASE WHEN verification_status='technical_error' THEN 1 ELSE 0 END) AS technical_errors
            FROM score_tasks WHERE run_id=?""",
         (run["id"],),
     ).fetchone()
@@ -135,6 +166,16 @@ def _render(connection: sqlite3.Connection, run: sqlite3.Row, forecasts: list[di
     source_inventory = connection.execute(
         """SELECT s.*, rs.status AS run_source_status, rs.error AS run_error FROM run_sources rs
            JOIN sources s ON s.id=rs.source_id WHERE rs.run_id=? ORDER BY s.published_at, s.title, s.url""",
+        (run["id"],),
+    ).fetchall()
+    excluded_rows = connection.execute(
+        """SELECT x.*, s.url, s.title AS source_title, s.published_at
+           FROM excluded_statements x JOIN sources s ON s.id=x.source_id
+           WHERE x.run_id=? ORDER BY x.speech_act, s.published_at, x.id""",
+        (run["id"],),
+    ).fetchall()
+    excluded_counts = connection.execute(
+        "SELECT speech_act, COUNT(*) AS n FROM excluded_statements WHERE run_id=? GROUP BY speech_act ORDER BY speech_act",
         (run["id"],),
     ).fetchall()
     unknown_date = metrics["date_unknown"]
@@ -167,34 +208,56 @@ def _render(connection: sqlite3.Connection, run: sqlite3.Row, forecasts: list[di
             f"| Найдено материалов | {metrics['source_total']} |",
             f"| Материалов с доступным текстом | {metrics['source_fetched']} / {metrics['source_total']} |",
             f"| Упоминаний прогнозов до дедупликации | {metrics['mentions']} |",
+            f"| Атомарных прогнозных компонентов до дедупликации | {metrics['atomic_forecasts']} |",
+            f"| Высказываний, сохранённых как не-прогнозы | {len(excluded_rows)} |",
             f"| Уникальных прогнозов | {metrics['unique_forecasts']} |",
             f"| Дата первого подтвержденного прогноза точная / приблизительная / неизвестная | {metrics['date_exact']} / {metrics['date_approximate']} / {unknown_date} уникальных прогнозов |",
+            f"| Прогнозов без подтвержденной даты высказывания | {metrics['statement_date_unverified_count']} / {metrics['unique_forecasts']} |",
             f"| Оценено уникальных прогнозов | {metrics['evaluated']} / {metrics['unique_forecasts']} |",
-            f"| Зрелые проверяемые исходы | {metrics['mature_n']} |",
+            f"| Зрелых прогнозов (срок истёк или исход установлен; условие наступило/не требуется) | {metrics['mature_forecast_count']} |",
+            f"| Успешно проверенных исходов с подтвержденной хронологией | {metrics['verified_outcome_count']} |",
+            f"| Прогнозов с истёкшим сроком и неустановленным исходом | {metrics['expired_unresolved_outcome_count']} |",
+            f"| \u041f\u0440\u043e\u0433\u043d\u043e\u0437\u043e\u0432, \u0441\u0435\u0439\u0447\u0430\u0441 \u043f\u043e\u043c\u0435\u0447\u0435\u043d\u043d\u044b\u0445 \u043a\u0430\u043a technical_error | {metrics['technical_verification_error_count']} |",
+            f"| Зрелые исходы без подтвержденной хронологии | {metrics['temporal_unverified']} |",
         ]
     )
     if metrics["strict_success_rate"] is None:
-        strict_value = f"н/д ({metrics['strict_success_numerator']} / {metrics['strict_success_denominator']}, знаменатель равен 0)"
+        strict_value = f"\u043d/\u0434 ({metrics['strict_success_numerator']} / {metrics['strict_success_denominator']}; n=0)"
     else:
-        strict_value = f"{metrics['strict_success_rate']:.1%} ({metrics['strict_success_numerator']} / {metrics['strict_success_denominator']})"
+        interval = metrics["strict_wilson_95ci"]
+        ci_text = f"; 95% Wilson \u0414\u0418 {interval[0]:.1%}\u2013{interval[1]:.1%}" if interval else ""
+        strict_value = f"{metrics['strict_success_rate']:.1%} ({metrics['strict_success_numerator']} / {metrics['strict_success_denominator']}; n={metrics['strict_sample_size']}{ci_text})"
     if metrics["weighted_score"] is None:
-        weighted_value = "н/д (зрелых исходов нет)"
+        weighted_value = f"\u043d/\u0434 ({metrics['weighted_numerator']:g} / {metrics['weighted_denominator']}; n=0)"
     else:
-        weighted_value = f"{metrics['weighted_score']:.1%} ({metrics['mature_n']} зрелых исхода)"
+        weighted_value = f"{metrics['weighted_score']:.1%} ({metrics['weighted_numerator']:g} / {metrics['weighted_denominator']}; n={metrics['weighted_sample_size']})"
     out.extend(
         [
-            f"| Строгая доля успеха fulfilled / (fulfilled + not_fulfilled) | {strict_value} |",
-            f"| Частичные успехи / зрелые исходы | {metrics['status_counts']['partially_fulfilled']} / {metrics['mature_n']} ({metrics['partial_success_rate']:.1%}) |" if metrics["partial_success_rate"] is not None else f"| Частичные успехи / зрелые исходы | {metrics['status_counts']['partially_fulfilled']} / 0 (доля н/д) |",
-            f"| Взвешенный балл: {metrics['weighted_rule']} | {weighted_value} |",
-            f"| Медианный горизонт до срока | {metrics['median_horizon_days']} дней (n={metrics['horizon_n']}; только точные даты) |" if metrics["median_horizon_days"] is not None else "| Медианный горизонт до срока | н/д (нет пар точных дат) |",
+            f"| \u0421\u0442\u0440\u043e\u0433\u0430\u044f \u0434\u043e\u043b\u044f \u0443\u0441\u043f\u0435\u0445\u0430 fulfilled / (fulfilled + not_fulfilled) | {strict_value} |",
+            f"| \u041e\u0445\u0432\u0430\u0442 \u0441\u0442\u0440\u043e\u0433\u043e\u0439 \u043e\u0446\u0435\u043d\u043a\u043e\u0439 \u0441\u0440\u0435\u0434\u0438 \u0443\u043d\u0438\u043a\u0430\u043b\u044c\u043d\u044b\u0445 \u043f\u0440\u043e\u0433\u043d\u043e\u0437\u043e\u0432 | {metrics['strict_coverage_numerator']} / {metrics['strict_coverage_denominator']} ({metrics['strict_coverage']:.1%}) |" if metrics["strict_coverage"] is not None else f"| \u041e\u0445\u0432\u0430\u0442 \u0441\u0442\u0440\u043e\u0433\u043e\u0439 \u043e\u0446\u0435\u043d\u043a\u043e\u0439 \u0441\u0440\u0435\u0434\u0438 \u0443\u043d\u0438\u043a\u0430\u043b\u044c\u043d\u044b\u0445 \u043f\u0440\u043e\u0433\u043d\u043e\u0437\u043e\u0432 | {metrics['strict_coverage_numerator']} / 0 (\u043d/\u0434) |",
+            f"| \u0427\u0430\u0441\u0442\u0438\u0447\u043d\u044b\u0435 \u0443\u0441\u043f\u0435\u0445\u0438 / \u0437\u0440\u0435\u043b\u044b\u0435 \u0438\u0441\u0445\u043e\u0434\u044b | {metrics['status_counts']['partially_fulfilled']} / {metrics['mature_n']} ({metrics['partial_success_rate']:.1%}) |" if metrics['partial_success_rate'] is not None else f"| \u0427\u0430\u0441\u0442\u0438\u0447\u043d\u044b\u0435 \u0443\u0441\u043f\u0435\u0445\u0438 / \u0437\u0440\u0435\u043b\u044b\u0435 \u0438\u0441\u0445\u043e\u0434\u044b | {metrics['status_counts']['partially_fulfilled']} / 0 (\u0434\u043e\u043b\u044f \u043d/\u0434) |",
+            f"| \u0412\u0437\u0432\u0435\u0448\u0435\u043d\u043d\u044b\u0439 \u0431\u0430\u043b\u043b: {metrics['weighted_rule']} | {weighted_value} |",
+            f"| \u041e\u0445\u0432\u0430\u0442 \u0432\u0437\u0432\u0435\u0448\u0435\u043d\u043d\u043e\u0439 \u043e\u0446\u0435\u043d\u043a\u043e\u0439 \u0441\u0440\u0435\u0434\u0438 \u0443\u043d\u0438\u043a\u0430\u043b\u044c\u043d\u044b\u0445 \u043f\u0440\u043e\u0433\u043d\u043e\u0437\u043e\u0432 | {metrics['weighted_coverage_numerator']} / {metrics['weighted_coverage_denominator']} ({metrics['weighted_coverage']:.1%}) |" if metrics["weighted_coverage"] is not None else f"| \u041e\u0445\u0432\u0430\u0442 \u0432\u0437\u0432\u0435\u0448\u0435\u043d\u043d\u043e\u0439 \u043e\u0446\u0435\u043d\u043a\u043e\u0439 \u0441\u0440\u0435\u0434\u0438 \u0443\u043d\u0438\u043a\u0430\u043b\u044c\u043d\u044b\u0445 \u043f\u0440\u043e\u0433\u043d\u043e\u0437\u043e\u0432 | {metrics['weighted_coverage_numerator']} / 0 (\u043d/\u0434) |",
+            f"| \u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0441\u0440\u0435\u0434\u0438 \u0437\u0440\u0435\u043b\u044b\u0445 \u043f\u0440\u043e\u0433\u043d\u043e\u0437\u043e\u0432 | {metrics['mature_coverage_numerator']} / {metrics['mature_coverage_denominator']} ({metrics['mature_coverage']:.1%}) |" if metrics["mature_coverage"] is not None else f"| \u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0441\u0440\u0435\u0434\u0438 \u0437\u0440\u0435\u043b\u044b\u0445 \u043f\u0440\u043e\u0433\u043d\u043e\u0437\u043e\u0432 | {metrics['mature_coverage_numerator']} / 0 (\u043d/\u0434) |",
+            f"| \u041c\u0435\u0434\u0438\u0430\u043d\u043d\u044b\u0439 \u0433\u043e\u0440\u0438\u0437\u043e\u043d \u0434\u043e \u0441\u0440\u043e\u043a\u0430 | {metrics['median_horizon_days']} \u0434\u043d\u0435\u0439 (n={metrics['horizon_n']}; \u0442\u043e\u043b\u044c\u043a\u043e \u0442\u043e\u0447\u043d\u044b\u0435 \u0434\u0430\u0442\u044b) |" if metrics['median_horizon_days'] is not None else "| \u041c\u0435\u0434\u0438\u0430\u043d\u043d\u044b\u0439 \u0433\u043e\u0440\u0438\u0437\u043e\u043d \u0434\u043e \u0441\u0440\u043e\u043a\u0430 | \u043d/\u0434 (\u043d\u0435\u0442 \u043f\u0430\u0440 \u0442\u043e\u0447\u043d\u044b\u0445 \u0434\u0430\u0442) |",
             "",
-            "### Распределение статусов",
+            "### \u041e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u044f \u0434\u043b\u044f \u0438\u043d\u0442\u0435\u0440\u043f\u0440\u0435\u0442\u0430\u0446\u0438\u0438",
             "",
-            "| Статус | Количество / все прогнозы с оценкой |",
-            "|---|---:|",
         ]
     )
-    for status in ("fulfilled", "partially_fulfilled", "not_fulfilled", "pending", "unclear", "not_verifiable"):
+    if metrics["metric_warnings"]:
+        for warning in metrics["metric_warnings"]:
+            out.append(f"- **{warning['code']}**: {warning['message']}")
+    else:
+        out.append("- \u0421\u0443\u0449\u0435\u0441\u0442\u0432\u0435\u043d\u043d\u044b\u0445 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u0439 \u043f\u043e \u0440\u0430\u0437\u043c\u0435\u0440\u0443 \u0432\u044b\u0431\u043e\u0440\u043a\u0438 \u0438 \u0434\u0438\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0435 \u043f\u043e\u043a\u0440\u044b\u0442\u0438\u044f \u043d\u0435 \u0432\u044b\u044f\u0432\u043b\u0435\u043d\u043e.")
+    out.extend([
+        "",
+        "### \u0420\u0430\u0441\u043f\u0440\u0435\u0434\u0435\u043b\u0435\u043d\u0438\u0435 \u0441\u0442\u0430\u0442\u0443\u0441\u043e\u0432",
+        "",
+        "| \u0421\u0442\u0430\u0442\u0443\u0441 | \u041a\u043e\u043b\u0438\u0447\u0435\u0441\u0442\u0432\u043e / \u0432\u0441\u0435 \u043f\u0440\u043e\u0433\u043d\u043e\u0437\u044b \u0441 \u043e\u0446\u0435\u043d\u043a\u043e\u0439 |",
+        "|---|---:|",
+    ])
+    for status in ("fulfilled", "partially_fulfilled", "not_fulfilled", "pending", "unclear", "insufficient_evidence", "not_verifiable", "condition_not_met"):
         out.append(f"| {STATUS_LABELS[status]} (`{status}`) | {metrics['status_counts'][status]} / {status_total} |")
     unscored = max(0, metrics["unique_forecasts"] - metrics["evaluated"])
     out.append(f"| {STATUS_LABELS['unscored']} | {unscored} / {metrics['unique_forecasts']} |")
@@ -204,7 +267,42 @@ def _render(connection: sqlite3.Connection, run: sqlite3.Row, forecasts: list[di
             out.append(f"| {markdown_cell(row['source_type'])} | {row['fetched'] or 0} / {row['n']} |")
     else:
         out.append("| Материалов пока нет | 0 / 0 |")
-    distribution_headers = ["n", "fulfilled", "partially_fulfilled", "not_fulfilled", "pending", "unclear", "not_verifiable", "unscored"]
+    coverage = metrics["source_coverage"]
+    out.extend([
+        "",
+        "## Охват источников и риск смещения",
+        "",
+        f"- Источников в основном корпусе: **{coverage['normal_source_total']}**; отдельные запросы аудита полноты: **{coverage['audit_query_count']}**, совпадений источников: **{coverage['audit_source_matches']}**, только аудитом найдено: **{coverage['audit_only_source_count']}**. Материалы только из аудита полноты не извлекаются и не влияют на оценку.",
+        "- Поисковые выдачи — это список потенциальных материалов. Короткие фрагменты поисковой выдачи не сохраняются как доказательства исхода.",
+        "",
+        "### Покрытие временных страт",
+        "",
+        "| Период поисковых запросов | Запросы | Успешные | Ошибки | Элементы выдачи | Источники |",
+        "|---|---:|---:|---:|---:|---:|",
+    ])
+    for row in coverage["by_stratum"]:
+        out.append(
+            f"| {row['stratum']} | {row['queries']} | {row['successful_queries']} | {row['failed_queries']} | "
+            f"{row['search_items_returned']} | {row['source_matches']} |"
+        )
+    if coverage["missing_strata"]:
+        out.append("")
+        out.append("Пробелы покрытия: " + ", ".join(coverage["missing_strata"]) + ".")
+    out.extend(["", "### Типы и происхождение источников", "", "| Поле | Значение | Источников |", "|---|---|---:|"])
+    for field, values in coverage["source_counts"].items():
+        for value, count in values.items():
+            out.append(f"| {field} | `{markdown_cell(value)}` | {count} |")
+    if coverage["warnings"]:
+        out.extend(["", "### Предупреждения о полноте выборки", ""])
+        for warning in coverage["warnings"]:
+            out.append(f"- **{warning['code']}**: {warning['message']}")
+    else:
+        out.extend(["", "Проверки не выявили явного перекоса покрытия по сохранённым метаданным."])
+    if excluded_rows:
+        out.extend(["", "### Исключённые речевые акты", "", "| Речевой акт | Количество |", "|---|---:|"])
+        for row in excluded_counts:
+            out.append(f"| `{row['speech_act']}` | {row['n']} |")
+    distribution_headers = ["n", "fulfilled", "partially_fulfilled", "not_fulfilled", "pending", "unclear", "insufficient_evidence", "not_verifiable", "condition_not_met", "unscored"]
     for title, key, rows in (
         ("Уникальные прогнозы по теме", "topic", metrics["by_topic"]),
         ("Уникальные прогнозы по типу", "type", metrics["by_type"]),
@@ -220,7 +318,7 @@ def _render(connection: sqlite3.Connection, run: sqlite3.Row, forecasts: list[di
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for forecast in forecasts:
         grouped[forecast["status"]].append(forecast)
-    for status in ("fulfilled", "partially_fulfilled", "not_fulfilled", "pending", "unclear", "not_verifiable", "unscored"):
+    for status in ("fulfilled", "partially_fulfilled", "not_fulfilled", "pending", "unclear", "insufficient_evidence", "not_verifiable", "unscored", "condition_not_met"):
         group = grouped.get(status, [])
         out.extend([f"### {STATUS_LABELS[status]} — {len(group)}", ""])
         if not group:
@@ -230,22 +328,59 @@ def _render(connection: sqlite3.Connection, run: sqlite3.Row, forecasts: list[di
             out.append(f"#### {item['summary']}")
             out.append("")
             out.append(f"- Дата первого подтвержденного высказывания: **{item['first_date'] or 'неизвестна'}** (основание: {item['first_date_basis']}; точность: {item['first_precision']}).")
+            out.append(f"- Тип речевого акта: `{item['speech_act'] or 'legacy_unclassified'}` (прогнозное утверждение).")
             if item["deadline"]:
                 out.append(f"- Срок: **{item['deadline']}**.")
+            out.append(f"- \u041d\u043e\u0440\u043c\u0430\u043b\u0438\u0437\u043e\u0432\u0430\u043d\u043d\u044b\u0439 \u0441\u0440\u043e\u043a: **{item['deadline_date'] or 'unknown'}**; \u0441\u0442\u0430\u0442\u0443\u0441 \u0441\u0440\u043e\u043a\u0430: **{item['deadline_status']}**.")
             if item["condition"]:
-                out.append(f"- Условие: {item['condition']}")
+                out.append(f"- \u0423\u0441\u043b\u043e\u0432\u0438\u0435: {item['condition']} (\u0441\u043e\u0441\u0442\u043e\u044f\u043d\u0438\u0435: {item['condition_status']}; \u0437\u0440\u0435\u043b\u043e\u0441\u0442\u044c: {item['maturity_status']}).")
             if item["topic"]:
                 out.append(f"- Тема: {item['topic']}.")
             for mention in item["mentions"]:
                 title = mention["source_title"] or mention["url"]
-                out.append(f"- Источник прогноза: {_markdown_link(title, mention['url'])}; место: {mention['locator'] or 'не указано'}.")
+                published = mention["published_at"] or "неизвестна"
+                statement_date = mention["statement_date"] if float(mention["date_confidence"] or 0) >= 0.8 else "не подтверждена"
+                out.append(
+                    f"- Источник прогноза: {_markdown_link(title, mention['url'])}; место: {mention['locator'] or 'не указано'}; "
+                    f"дата публикации источника: {published}; дата оригинального высказывания: {statement_date}."
+                )
+                out.append(f"  - Тип речевого акта: `{mention['speech_act'] or 'legacy_unclassified'}`.")
                 if mention["transcript_source"]:
                     out.append(f"  - Опубликованный транскрипт: {_markdown_link('ссылка', mention['transcript_source'])}.")
                 if mention["quote"]:
                     out.append(f"  - Цитата: “{mention['quote'].replace(chr(10), ' ')}”")
+                if mention["parent_quote"] and mention["parent_quote"] != mention["quote"]:
+                    out.append(f"  - Parent utterance: “{mention['parent_quote'].replace(chr(10), ' ')}”")
+                if mention["parent_context"]:
+                    out.append(f"  - Parent context: “{mention['parent_context'].replace(chr(10), ' ')}”")
+                dependencies = json_value(mention["dependencies_json"], [])
+                if dependencies:
+                    rendered_dependencies = "; ".join(
+                        f"{dependency.get('relation', 'related')} → {dependency.get('component_id', 'unknown')}"
+                        for dependency in dependencies if isinstance(dependency, dict)
+                    )
+                    if rendered_dependencies:
+                        out.append(f"  - Atomic dependency: {rendered_dependencies}.")
+                if mention["date_evidence"]:
+                    out.append(f"  - Доказательство датирования: `{mention['date_evidence']}`")
+            if item["variant_relations"]:
+                out.append("- Связанные версии того же события:")
+                for relation in item["variant_relations"]:
+                    if relation["variant_root"] == item["id"]:
+                        label, related_summary = "Версия связана с исходным прогнозом", relation["original_summary"]
+                    else:
+                        label, related_summary = "Для прогноза сохранена изменённая версия", relation["variant_summary"]
+                    out.append(f"  - {label}: {related_summary}. Причина различия: {relation['rationale']}")
+            if item["verification_status"] == "technical_error":
+                out.append(f"- Outcome verification stopped because of a technical error; this forecast is excluded from outcome metrics: {item['verification_error'] or 'error details were not saved'}")
             evaluation = item["evaluation"]
             if evaluation:
                 out.append(f"- Статус модели: **{evaluation['status']}** на {evaluation['as_of']}. Обоснование: {evaluation['rationale']}")
+                if item["evaluation_conflict"]:
+                    out.append(f"- Противоречивые статусы повторных оценок: {', '.join(item['conflicting_statuses'])}. Сводный статус: **unclear**.")
+                if evaluation["status"] in {"fulfilled", "partially_fulfilled", "not_fulfilled"}:
+                    temporal_label = "подтверждена" if evaluation["temporal_status"] == "verified" else "не подтверждена; этот исход не входит в коэффициенты"
+                    out.append(f"- Предварительный характер высказывания до исхода: {temporal_label}; дата исхода: {evaluation['outcome_date'] or 'не установлена'}.")
                 if evaluation["confidence"] is not None:
                     out.append(f"- Уверенность модели: {float(evaluation['confidence']):.0%} (субъективная оценка модели).")
                 overrides = connection.execute(
@@ -264,6 +399,20 @@ def _render(connection: sqlite3.Connection, run: sqlite3.Row, forecasts: list[di
             elif evaluation:
                 out.append("- Свидетельства результата: не сохранены.")
             out.append("")
+    if excluded_rows:
+        out.extend(["## Исключённые из прогнозной выборки фрагменты", ""])
+        for row in excluded_rows:
+            title = row["source_title"] or row["url"]
+            out.append(f"### `{row['speech_act']}` — {row['summary'] or row['exclusion_reason']}")
+            out.append("")
+            out.append(f"- Источник: {_markdown_link(title, row['url'])}; публикация: {row['published_at'] or 'неизвестна'}; место: {row['locator']}.")
+            out.append(f"- Цитата: “{row['quote'].replace(chr(10), ' ')}”")
+            if row["parent_quote"] != row["quote"]:
+                out.append(f"- Полное высказывание: “{row['parent_quote'].replace(chr(10), ' ')}”")
+            if row["parent_context"]:
+                out.append(f"- Контекст: “{row['parent_context'].replace(chr(10), ' ')}”")
+            out.append(f"- Основание исключения: {row['exclusion_reason']} (атрибуция: `{row['attribution']}`).")
+            out.append("")
     out.extend(["## Охват и ограничения", ""])
     out.append(f"- Обработано поисковых запросов/импортов: {len(logs)} записей журнала.")
     failures = [row for row in logs if row["status"] not in {"complete"}]
@@ -278,7 +427,7 @@ def _render(connection: sqlite3.Connection, run: sqlite3.Row, forecasts: list[di
                 f"- Поиск: {float(score_task_metrics['search_seconds'] or 0):.1f} с; загрузка: {float(score_task_metrics['fetch_seconds'] or 0):.1f} с; LLM: {float(score_task_metrics['llm_seconds'] or 0):.1f} с.",
                 f"- Ожидание готового пакета для LLM: {float(score_metrics['llm_idle_seconds'] or 0):.1f} с; ожидание в очереди LLM: {float(score_task_metrics['llm_queue_wait_seconds'] or 0):.1f} с.",
                 f"- Пиковая очередь I/O: поиск {score_metrics['search_queue_peak']}, загрузка {score_metrics['fetch_queue_peak']}; очередь готовых пакетов: {score_metrics['llm_queue_peak']}.",
-                f"- Прогнозов с ошибками: поиск {score_task_metrics['search_partial'] or 0}, загрузка {score_task_metrics['fetch_partial'] or 0}, LLM {score_task_metrics['llm_failed'] or 0}.",
+                f"- \u041f\u0440\u043e\u0433\u043d\u043e\u0437\u043e\u0432 \u0441 \u043e\u0448\u0438\u0431\u043a\u0430\u043c\u0438: \u043f\u043e\u0438\u0441\u043a {score_task_metrics['search_partial'] or 0}, \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0430 {score_task_metrics['fetch_partial'] or 0}, LLM {score_task_metrics['llm_failed'] or 0}; \u0442\u0435\u0445\u043d\u0438\u0447\u0435\u0441\u043a\u0438\u0445 \u043e\u0448\u0438\u0431\u043e\u043a \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0438 {score_task_metrics['technical_errors'] or 0}.",
             ]
         )
     out.append("- Материал с датой только по году или месяцу включается в корпус, только если весь этот календарный интервал помещается в заданный период; так неизвестная часть даты не попадает за границу среза.")

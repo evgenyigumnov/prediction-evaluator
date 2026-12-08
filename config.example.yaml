@@ -1,5 +1,5 @@
-# Required for forecast extraction and evaluation. Search uses the built-in
-# no-key provider chain; paths and pipeline options use their built-in defaults.
+# Required for forecast extraction and evaluation. If BRAVE_SEARCH_API_KEY is
+# set in .env, Brave Search is tried first; public providers are fallbacks.
 llm:
   baseUrl: http://localhost:8000/v1
   model: qwen4-35b-a3b-130k
@@ -9,7 +9,14 @@ llm:
   #   enable_thinking: false
 
 search:
+  braveApiKeyEnv: BRAVE_SEARCH_API_KEY
+  braveEndpoint: https://api.search.brave.com/res/v1/web/search
+  braveCount: 10
+  braveCountry: ALL
+  # Leave blank to let Brave infer the language from the query.
+  braveSearchLang: ""
   maxConcurrentRequests: 2
+  providerFailureCooldownSeconds: 5
 
 pipeline:
   scoreSearchWorkers: 6
@@ -20,5 +27,9 @@ pipeline:
   maxConcurrentRequestsPerDomain: 2
   maxQueuedIoTasks: 12
   discoveryWorkers: 4
+  maxSearchQueries: 32
+  discoveryStratumYears: 5
+  includeCompletenessAudit: true
+  maxCompletenessAuditQueries: 8
   ingestWorkers: 6
   scoreProgressSeconds: 10

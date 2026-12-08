@@ -28,10 +28,16 @@ DEFAULTS: dict[str, Any] = {
         "provider": "http-json",
         "endpoint": "",
         "apiKeyEnv": "SEARCH_API_KEY",
+        "braveApiKeyEnv": "BRAVE_SEARCH_API_KEY",
+        "braveEndpoint": "https://api.search.brave.com/res/v1/web/search",
+        "braveCount": 10,
+        "braveCountry": "ALL",
+        "braveSearchLang": "",
         "queryParam": "q",
         "resultsPath": "results",
         "timeoutSeconds": 12,
         "maxConcurrentRequests": 2,
+        "providerFailureCooldownSeconds": 5,
     },
     "paths": {
         "database": "data/prediction.sqlite",
@@ -45,7 +51,10 @@ DEFAULTS: dict[str, Any] = {
         "maxDownloadBytes": 20_000_000,
         "chunkChars": 18_000,
         "chunkOverlap": 1_000,
-        "maxSearchQueries": 8,
+        "maxSearchQueries": 32,
+        "discoveryStratumYears": 5,
+        "includeCompletenessAudit": True,
+        "maxCompletenessAuditQueries": 8,
         "scoreSearchWorkers": 6,
         "scoreFetchWorkers": 6,
         "scoreLlmWorkers": 1,
@@ -110,7 +119,8 @@ class AppConfig:
     @property
     def search_configured(self) -> bool:
         search = self.section("search")
-        return bool(search.get("endpoint"))
+        brave_env = str(search.get("braveApiKeyEnv") or "BRAVE_SEARCH_API_KEY")
+        return bool(search.get("endpoint") or os.environ.get(brave_env))
 
 
 def load_config(config_path: str | None = None) -> AppConfig:

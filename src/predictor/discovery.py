@@ -5,13 +5,16 @@ from __future__ import annotations
 import csv
 import http.cookiejar
 import json
+import os
 import re
 import threading
+import time
 import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import date
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -31,15 +34,334 @@ class SearchResult:
     published_precision: str = "unknown"
     spoken_at: str | None = None
     spoken_precision: str = "unknown"
+    spoken_date_confidence: float | None = None
+    spoken_date_evidence: str = ""
     query: str = ""
     transcript_url: str = ""
     provider: str = ""
+    source_genre: str = "unknown"
+    source_role: str = "unknown"
+    authorship_status: str = "unknown"
+    attribution: str = "unclear"
+    attribution_confidence: float | None = None
+    discovery_purpose: str = "discovery"
+    discovery_stratum: str | None = None
+    discovery_genre: str | None = None
+
+
+@dataclass(frozen=True)
+class DiscoveryQuery:
+    query: str
+    period_stratum: str | None
+    genre: str
+    purpose: str = "discovery"
+
+
+DISCOVERY_GENRES: tuple[tuple[str, str], ...] = (
+    ("interview", "interview OR интервью"),
+    ("speech_transcript", "speech OR выступление OR стенограмма"),
+    ("archive", "archive OR архив OR запись"),
+    ("contemporaneous_press", "newspaper OR газета OR интервью"),
+)
+MAX_YOUTUBE_VIDEOS_PER_RUN = 100
+MAX_DISCOVERY_QUERY_CHARS = 180
+MAX_URLENCODED_DISCOVERY_QUERY_CHARS = 1400
+
+
+SOURCE_GENRES = {
+    "interview", "speech", "transcript", "archive", "press", "official_record", "video", "other", "unknown",
+}
+SOURCE_ROLES = {"primary", "contemporaneous_secondary", "retrospective_secondary", "unknown"}
+AUTHORSHIP_STATUSES = {"confirmed", "attributed", "disputed", "unknown"}
+
+
+def _normalized_choice(value: object, allowed: set[str], default: str = "unknown") -> str:
+    normalized = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return normalized if normalized in allowed else default
+
+
+def period_strata(start_date: str, end_date: str, years_per_stratum: int = 5) -> list[tuple[int, int]]:
+    """Split an inclusive research window into evenly sized year strata."""
+    start_year = date.fromisoformat(start_date).year
+    end_year = date.fromisoformat(end_date).year
+    if end_year < start_year:
+        raise ValueError("Research window end date must not precede its start date")
+    if years_per_stratum < 1:
+        raise ValueError("years_per_stratum must be positive")
+    return [
+        (year, min(year + years_per_stratum - 1, end_year))
+        for year in range(start_year, end_year + 1, years_per_stratum)
+    ]
+
+
+def urlencoded_query_length(query: str, parameter: str = "query") -> int:
+    """Length of the query parameter as sent by the built-in form/GET adapters."""
+    return len(urllib.parse.urlencode({parameter: query}))
+
+
+def _name_alias_variants(name: str, aliases: list[str]) -> list[str]:
+    primary = " ".join(name.split()).strip().replace('"', "")
+    values = [*aliases, transliterate(primary)]
+    return list(dict.fromkeys(
+        normalized
+        for value in values
+        if (normalized := " ".join(str(value).split()).strip().replace('"', ""))
+        and normalized.casefold() != primary.casefold()
+        and len(normalized) <= 80
+    ))
+
+
+def person_video_search_queries(name: str) -> list[str]:
+    """Queries shared by general web discovery and the direct YouTube search."""
+    primary = " ".join(str(name).split()).strip().replace('"', "")
+    if not primary:
+        return []
+    return [f"{primary} прогнозы", f"{primary} интервью"]
+
+
+def _rotating_entity(name: str, variants: list[str], index: int, total: int) -> str:
+    primary = " ".join(name.split()).strip().replace('"', "")
+    if not primary:
+        raise ValueError("Discovery requires a non-empty person name")
+    if not variants:
+        return f'"{primary}"'
+    if total < len(variants):
+        alias_index = round(index * (len(variants) - 1) / max(1, total - 1))
+    else:
+        alias_index = index % len(variants)
+    return f'("{primary}" OR "{variants[alias_index]}")'
+
+
+def _bounded_discovery_query(entity: str, years: str, genre_terms: str, primary_name: str) -> str:
+    """Keep request sizes small enough for the built-in GET and POST providers."""
+    query = f"{entity} {years} ({genre_terms})"
+    if len(query) <= MAX_DISCOVERY_QUERY_CHARS and urlencoded_query_length(query) <= MAX_URLENCODED_DISCOVERY_QUERY_CHARS:
+        return query
+    # If unusual names push a query over the cap, retain the full primary name
+    # and stratum while omitting its optional alias before reducing genre terms.
+    primary_only = f'"{" ".join(primary_name.split()).strip().replace(chr(34), "")}"'
+    for terms in (genre_terms.split(" OR ")[0], "archive"):
+        candidate = f"{primary_only} {years} ({terms})"
+        if len(candidate) <= MAX_DISCOVERY_QUERY_CHARS and urlencoded_query_length(candidate) <= MAX_URLENCODED_DISCOVERY_QUERY_CHARS:
+            return candidate
+    raise ValueError("Person name and period exceed the safe discovery query size")
+
+
+def _evenly_spaced_indices(count: int, requested: int) -> list[int]:
+    if count <= 0 or requested <= 0:
+        return []
+    if requested >= count:
+        return list(range(count))
+    if requested == 1:
+        return [round((count - 1) / 2)]
+    return sorted({round(index * (count - 1) / (requested - 1)) for index in range(requested)})
+
+
+def make_discovery_query_plans(
+    name: str,
+    aliases: list[str],
+    period_start: str,
+    period_end: str,
+    max_queries: int = 32,
+    years_per_stratum: int = 5,
+) -> list[DiscoveryQuery]:
+    """Create outcome-neutral, name-variant queries spread over source genres and time."""
+    if max_queries < 1:
+        return []
+    strata = period_strata(period_start, period_end, years_per_stratum)
+    aliases_for_rotation = _name_alias_variants(name, aliases)
+    combinations: list[tuple[int, int, int, str, str]] = []
+    for stratum_index, (first, last) in enumerate(strata):
+        for genre_offset in range(len(DISCOVERY_GENRES)):
+            genre_index = (genre_offset + stratum_index) % len(DISCOVERY_GENRES)
+            genre, terms = DISCOVERY_GENRES[genre_index]
+            combinations.append((stratum_index, first, last, genre, terms))
+
+    if max_queries < len(strata):
+        selected_strata = _evenly_spaced_indices(len(strata), max_queries)
+        selected = [
+            (index, *strata[index], DISCOVERY_GENRES[rank % len(DISCOVERY_GENRES)][0],
+             DISCOVERY_GENRES[rank % len(DISCOVERY_GENRES)][1])
+            for rank, index in enumerate(selected_strata)
+        ]
+    else:
+        ordered = [
+            combinations[stratum_index * len(DISCOVERY_GENRES) + round_index]
+            for round_index in range(len(DISCOVERY_GENRES))
+            for stratum_index in range(len(strata))
+        ]
+        selected = ordered[:max_queries]
+
+    plans: list[DiscoveryQuery] = []
+    for query_index, (stratum_index, first, last, genre, terms) in enumerate(selected):
+        entity = _rotating_entity(name, aliases_for_rotation, query_index, len(selected))
+        years = "(" + " OR ".join(str(year) for year in range(first, last + 1)) + ")"
+        query = _bounded_discovery_query(entity, years, terms, name)
+        plans.append(DiscoveryQuery(query, f"{first}-{last}", genre))
+    plans.extend(
+        DiscoveryQuery(query, None, "direct_forecast" if index == 0 else "direct_interview")
+        for index, query in enumerate(person_video_search_queries(name))
+    )
+    return plans
+
+
+def make_completeness_audit_queries(
+    name: str,
+    aliases: list[str],
+    period_start: str,
+    period_end: str,
+    max_queries: int = 8,
+    years_per_stratum: int = 5,
+) -> list[DiscoveryQuery]:
+    """Optional discovery-only searches for coverage audits; never scoring evidence."""
+    if max_queries < 1:
+        return []
+    strata = period_strata(period_start, period_end, years_per_stratum)
+    aliases_for_rotation = _name_alias_variants(name, aliases)
+    audit_terms = (
+        '"ошибочный прогноз"', '"не сбылось"', '"не оправдался прогноз"',
+        '"failed prediction"', '"did not come true"',
+    )
+    indices = _evenly_spaced_indices(len(strata), max_queries)
+    plans: list[DiscoveryQuery] = []
+    for query_index, index in enumerate(indices):
+        first, last = strata[index]
+        years = "(" + " OR ".join(str(year) for year in range(first, last + 1)) + ")"
+        entity = _rotating_entity(name, aliases_for_rotation, query_index, len(indices))
+        terms = audit_terms[query_index % len(audit_terms)]
+        plans.append(DiscoveryQuery(
+            query=_bounded_discovery_query(entity, years, terms, name),
+            period_stratum=f"{first}-{last}",
+            genre="completeness_audit",
+            purpose="completeness_audit",
+        ))
+    return plans
+
+
+def _serialize_spoken_date_evidence(value: object) -> str:
+    """Serialize structured imported date provenance without losing its schema."""
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value or "")
 
 
 class SearchAdapter(Protocol):
     provider: str
 
     def search(self, query: str) -> list[SearchResult]: ...
+
+
+def youtube_video_id(url: str) -> str | None:
+    """Extract the stable 11-character ID from a public YouTube video URL."""
+    parsed = urllib.parse.urlsplit(str(url or "").strip())
+    host = (parsed.hostname or "").lower()
+    candidate = ""
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        candidate = parsed.path.strip("/").split("/", 1)[0]
+    elif host == "youtube.com" or host.endswith(".youtube.com") or host == "youtube-nocookie.com" or host.endswith(".youtube-nocookie.com"):
+        if parsed.path.rstrip("/") == "/watch":
+            candidate = urllib.parse.parse_qs(parsed.query).get("v", [""])[0]
+        else:
+            parts = parsed.path.strip("/").split("/")
+            if len(parts) > 1 and parts[0] in {"shorts", "live", "embed", "v"}:
+                candidate = parts[1]
+    return candidate if re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate) else None
+
+
+def search_youtube_videos(
+    name: str,
+    *,
+    limit: int = MAX_YOUTUBE_VIDEOS_PER_RUN,
+    excluded_video_ids: set[str] | None = None,
+) -> tuple[list[SearchResult], dict[str, int], dict[str, str]]:
+    """Search YouTube with yt-dlp, returning at most `limit` unique videos.
+
+    The two targeted queries are searched separately and interleaved so both
+    forecast and interview results can contribute to the bounded result set.
+    This only reads YouTube metadata; it does not download video or audio.
+    """
+    bounded_limit = max(0, min(int(limit), MAX_YOUTUBE_VIDEOS_PER_RUN))
+    queries = person_video_search_queries(name)
+    if bounded_limit == 0 or not queries:
+        return [], {}, {}
+
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        return [], {}, {query: f"yt-dlp is unavailable: {exc}" for query in queries}
+
+    options = {
+        "extract_flat": True,
+        "skip_download": True,
+        "quiet": True,
+        "no_warnings": True,
+        "ignoreerrors": True,
+        "socket_timeout": 20,
+        "retries": 1,
+        "extractor_retries": 1,
+        "cachedir": False,
+        "extractor_args": {"youtube": {"player_client": ["web", "tv"]}},
+    }
+    excluded = set(excluded_video_ids or ())
+    seen = set(excluded)
+    candidates: dict[str, list[SearchResult]] = {query: [] for query in queries}
+    errors: dict[str, str] = {}
+    try:
+        with yt_dlp.YoutubeDL(options) as youtube:
+            for query in queries:
+                try:
+                    payload = youtube.extract_info(f"ytsearch{MAX_YOUTUBE_VIDEOS_PER_RUN}:{query}", download=False) or {}
+                except Exception as exc:
+                    errors[query] = str(exc)
+                    continue
+                entries = payload.get("entries") or []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    video_id = str(entry.get("id") or "")
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                        video_id = youtube_video_id(str(entry.get("url") or "")) or ""
+                    if not video_id or video_id in seen:
+                        continue
+                    seen.add(video_id)
+                    upload_date = str(entry.get("release_date") or entry.get("upload_date") or "")
+                    published_at = None
+                    precision = "unknown"
+                    if re.fullmatch(r"\d{8}", upload_date):
+                        published_at = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:8]}"
+                        precision = "day"
+                    candidates[query].append(SearchResult(
+                        url=f"https://www.youtube.com/watch?v={video_id}",
+                        title=str(entry.get("title") or "YouTube video"),
+                        snippet=str(entry.get("description") or ""),
+                        author=str(entry.get("channel") or entry.get("uploader") or ""),
+                        published_at=published_at,
+                        published_precision=precision,
+                        query=query,
+                        provider="youtube-yt-dlp",
+                        source_genre="video",
+                        attribution="unclear",
+                    ))
+    except Exception as exc:
+        return [], {}, {query: str(exc) for query in queries}
+
+    counts = {query: len(rows) for query, rows in candidates.items()}
+    selected: list[SearchResult] = []
+    offsets = {query: 0 for query in queries}
+    while len(selected) < bounded_limit:
+        advanced = False
+        for query in queries:
+            index = offsets[query]
+            if index >= len(candidates[query]):
+                continue
+            selected.append(candidates[query][index])
+            offsets[query] += 1
+            advanced = True
+            if len(selected) >= bounded_limit:
+                break
+        if not advanced:
+            break
+    return selected, counts, errors
 
 
 def search_with_provider(
@@ -115,6 +437,14 @@ class HttpJsonSearchAdapter:
                 continue
             pub, precision = parse_date(item.get("published_at") or item.get("published_date") or item.get("date"))
             spoken, spoken_precision = parse_date(item.get("spoken_at") or item.get("utterance_date"))
+            try:
+                spoken_confidence = float(item.get("spoken_date_confidence")) if item.get("spoken_date_confidence") is not None else None
+            except (TypeError, ValueError):
+                spoken_confidence = None
+            try:
+                attribution_confidence = float(item.get("attribution_confidence")) if item.get("attribution_confidence") is not None else None
+            except (TypeError, ValueError):
+                attribution_confidence = None
             results.append(
                 SearchResult(
                     url=str(candidate_url),
@@ -125,11 +455,105 @@ class HttpJsonSearchAdapter:
                     published_precision=precision,
                     spoken_at=spoken,
                     spoken_precision=spoken_precision,
+                    spoken_date_confidence=spoken_confidence,
+                    spoken_date_evidence=_serialize_spoken_date_evidence(item.get("spoken_date_evidence")),
                     query=query,
                     transcript_url=str(item.get("transcript_url") or item.get("transcript") or ""),
                     provider=self.provider,
+                    source_genre=_normalized_choice(item.get("source_genre") or item.get("genre"), SOURCE_GENRES),
+                    source_role=_normalized_choice(item.get("source_role"), SOURCE_ROLES),
+                    authorship_status=_normalized_choice(item.get("authorship_status"), AUTHORSHIP_STATUSES),
+                    attribution=str(item.get("attribution") or "unclear"),
+                    attribution_confidence=attribution_confidence,
                 )
             )
+        return results, self.provider
+
+
+class BraveSearchApiAdapter:
+    """Brave Web Search API client authenticated with X-Subscription-Token."""
+
+    provider = "brave"
+
+    def __init__(self, config: AppConfig):
+        self.settings = config.section("search")
+        self.api_key_env = str(self.settings.get("braveApiKeyEnv") or "BRAVE_SEARCH_API_KEY")
+        self.api_key = os.environ.get(self.api_key_env, "").strip()
+        self.endpoint = str(
+            self.settings.get("braveEndpoint") or "https://api.search.brave.com/res/v1/web/search"
+        ).strip()
+        self.timeout = max(1.0, float(self.settings.get("timeoutSeconds", 12)))
+        self.count = max(1, min(20, int(self.settings.get("braveCount", 10))))
+        self.country = str(self.settings.get("braveCountry") or "ALL").strip()
+        self.search_lang = str(self.settings.get("braveSearchLang") or "").strip()
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key)
+
+    def search(self, query: str) -> list[SearchResult]:
+        return self.search_with_provider(query)[0]
+
+    def search_with_provider(self, query: str) -> tuple[list[SearchResult], str]:
+        if not self.configured:
+            raise RuntimeError(f"Brave Search API token is missing from {self.api_key_env}.")
+        query = str(query or "").strip()
+        if not query:
+            raise ValueError("Brave Search API query cannot be empty")
+        params: dict[str, Any] = {
+            "q": query,
+            "count": self.count,
+            "text_decorations": False,
+        }
+        if self.country:
+            params["country"] = self.country
+        if self.search_lang:
+            params["search_lang"] = self.search_lang
+        url = self.endpoint + ("&" if "?" in self.endpoint else "?") + urllib.parse.urlencode(params)
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "X-Subscription-Token": self.api_key,
+                "User-Agent": "PredictionEvaluator/0.1",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                payload = json.loads(response.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(1000).decode("utf-8", errors="replace").strip()
+            suffix = f": {detail[:300]}" if detail else ""
+            raise RuntimeError(f"Brave Search API HTTP {exc.code}{suffix}") from exc
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Brave Search API request failed: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise RuntimeError("Brave Search API response must be a JSON object")
+        web_payload = payload.get("web")
+        if not isinstance(web_payload, dict) or not isinstance(web_payload.get("results"), list):
+            raise RuntimeError("Brave Search API response did not contain web.results")
+
+        results: list[SearchResult] = []
+        for item in web_payload["results"]:
+            if not isinstance(item, dict):
+                continue
+            url_value = str(item.get("url") or "").strip()
+            if not url_value:
+                continue
+            profile = item.get("profile") if isinstance(item.get("profile"), dict) else {}
+            published, precision = parse_date(
+                item.get("page_age") or item.get("page_published_date") or item.get("published_at")
+            )
+            results.append(SearchResult(
+                url=url_value,
+                title=str(item.get("title") or ""),
+                snippet=str(item.get("description") or item.get("snippet") or ""),
+                author=str(profile.get("name") or item.get("author") or ""),
+                published_at=published,
+                published_precision=precision,
+                query=query,
+                provider=self.provider,
+            ))
         return results, self.provider
 
 
@@ -401,6 +825,10 @@ def _mcp_result_records(value: Any, query: str, provider: str) -> list[SearchRes
             snippet = "\n\n".join(str(part) for part in excerpts if part)
         published, precision = parse_date(row.get("published_at") or row.get("published_date") or row.get("publish_date") or row.get("publishedDate"))
         spoken, spoken_precision = parse_date(row.get("spoken_at") or row.get("utterance_date"))
+        try:
+            spoken_confidence = float(row.get("spoken_date_confidence")) if row.get("spoken_date_confidence") is not None else None
+        except (TypeError, ValueError):
+            spoken_confidence = None
         results.append(
             SearchResult(
                 url=url,
@@ -411,6 +839,8 @@ def _mcp_result_records(value: Any, query: str, provider: str) -> list[SearchRes
                 published_precision=precision,
                 spoken_at=spoken,
                 spoken_precision=spoken_precision,
+                spoken_date_confidence=spoken_confidence,
+                spoken_date_evidence=_serialize_spoken_date_evidence(row.get("spoken_date_evidence")),
                 query=query,
                 transcript_url=str(row.get("transcript_url") or ""),
                 provider=provider,
@@ -460,29 +890,39 @@ def _search_exa(query: str, timeout: float) -> list[SearchResult]:
 
 
 class AutomaticWebSearchAdapter:
-    """Search with public, keyless providers and fall back when one is blocked."""
+    """Use configured Brave search first, then other configured/public providers."""
 
     provider = "auto-keyless"
 
     def __init__(self, config: AppConfig):
+        self.brave = BraveSearchApiAdapter(config)
         self.configured = HttpJsonSearchAdapter(config)
         settings = config.section("search")
         self.timeout = max(1.0, float(settings.get("timeoutSeconds", 12)))
         per_provider = max(1, int(settings.get("maxConcurrentRequests", 2)))
         self._thread_state = threading.local()
-        self._unavailable: dict[str, str] = {}
+        self._provider_failures: dict[str, int] = {}
+        self._provider_retry_after: dict[str, float] = {}
+        self._provider_failure_cooldown = max(
+            0.0, float(settings.get("providerFailureCooldownSeconds", 5))
+        )
         self._unavailable_lock = threading.Lock()
-        self._providers = (
+        providers: list[tuple[str, Any]] = []
+        if self.brave.configured:
+            providers.append(("brave", lambda query, _timeout: self.brave.search(query)))
+        if self.configured.configured:
+            providers.append((self.configured.provider, lambda query, _timeout: self.configured.search(query)))
+        providers.extend((
             ("parallel", _search_parallel),
             ("exa", _search_exa),
             ("duckduckgo", _search_duckduckgo),
             ("startpage", _search_startpage),
-        )
+        ))
+        self._providers = tuple(providers)
         self._provider_semaphores = {
             provider: threading.BoundedSemaphore(per_provider)
             for provider, _ in self._providers
         }
-        self._configured_semaphore = threading.BoundedSemaphore(per_provider)
 
     @property
     def last_provider(self) -> str:
@@ -498,42 +938,45 @@ class AutomaticWebSearchAdapter:
     def search_with_provider(self, query: str) -> tuple[list[SearchResult], str]:
         failures: list[str] = []
         last_attempted = self.provider
-        if self.configured.configured:
-            self.last_provider = self.configured.provider
-            try:
-                with self._configured_semaphore:
-                    results, provider = self.configured.search_with_provider(query)
-                last_attempted = provider
-                if results:
-                    self.last_provider = provider
-                    return results, provider
-            except Exception as exc:
-                failures.append(f"{self.configured.provider}: {exc}")
-
+        successful_provider: str | None = None
+        search_succeeded = False
         for provider, search in self._providers:
             self.last_provider = provider
             last_attempted = provider
             with self._unavailable_lock:
-                unavailable = provider in self._unavailable
-            if unavailable:
-                failures.append(f"{provider}: skipped after earlier error")
+                retry_after = self._provider_retry_after.get(provider, 0.0)
+            if retry_after > time.monotonic():
+                remaining = retry_after - time.monotonic()
+                failures.append(f"{provider}: temporarily unavailable; retry in {remaining:.1f}s")
                 continue
             try:
                 with self._provider_semaphores[provider]:
                     results = search(query, self.timeout)
+                successful_provider = provider
+                search_succeeded = True
+                with self._unavailable_lock:
+                    self._provider_failures.pop(provider, None)
+                    self._provider_retry_after.pop(provider, None)
                 if results:
+                    for result in results:
+                        result.query = result.query or query
+                        result.provider = result.provider or provider
                     self.last_provider = provider
                     return results, provider
             except Exception as exc:
                 message = str(exc)
                 with self._unavailable_lock:
-                    self._unavailable.setdefault(provider, message)
+                    count = self._provider_failures.get(provider, 0) + 1
+                    self._provider_failures[provider] = count
+                    cooldown = min(self._provider_failure_cooldown * (2 ** (count - 1)), 300.0)
+                    self._provider_retry_after[provider] = time.monotonic() + cooldown
                 failures.append(f"{provider}: {message}")
-        with self._unavailable_lock:
-            all_unavailable = all(provider in self._unavailable for provider, _ in self._providers)
-        if all_unavailable:
+        if search_succeeded:
+            self.last_provider = successful_provider or last_attempted
+            return [], self.last_provider
+        if failures:
             details = "; ".join(failures[-4:])
-            raise RuntimeError("All built-in search providers failed. " + details)
+            raise RuntimeError("All available search providers failed or are cooling down. " + details)
         self.last_provider = last_attempted
         return [], last_attempted
 
@@ -572,6 +1015,14 @@ def import_search_results(path: str | Path) -> list[SearchResult]:
             record.get("published_at") or record.get("published_date") or record.get("date")
         )
         spoken_at, spoken_precision = parse_date(record.get("spoken_at") or record.get("utterance_date"))
+        try:
+            spoken_confidence = float(record.get("spoken_date_confidence")) if record.get("spoken_date_confidence") is not None else None
+        except (TypeError, ValueError):
+            spoken_confidence = None
+        try:
+            attribution_confidence = float(record.get("attribution_confidence")) if record.get("attribution_confidence") is not None else None
+        except (TypeError, ValueError):
+            attribution_confidence = None
         results.append(
             SearchResult(
                 url=url,
@@ -582,9 +1033,16 @@ def import_search_results(path: str | Path) -> list[SearchResult]:
                 published_precision=precision,
                 spoken_at=spoken_at,
                 spoken_precision=spoken_precision,
+                spoken_date_confidence=spoken_confidence,
+                spoken_date_evidence=_serialize_spoken_date_evidence(record.get("spoken_date_evidence")),
                 query=str(record.get("query") or "imported result"),
                 transcript_url=str(record.get("transcript_url") or record.get("transcript") or ""),
                 provider="file-import",
+                source_genre=_normalized_choice(record.get("source_genre") or record.get("genre"), SOURCE_GENRES),
+                source_role=_normalized_choice(record.get("source_role"), SOURCE_ROLES),
+                authorship_status=_normalized_choice(record.get("authorship_status"), AUTHORSHIP_STATUSES),
+                attribution=str(record.get("attribution") or "unclear"),
+                attribution_confidence=attribution_confidence,
             )
         )
     return results
@@ -601,24 +1059,22 @@ def transliterate(value: str) -> str:
     return "".join(mapping.get(char.lower(), char) for char in value)
 
 
-def make_discovery_queries(name: str, aliases: list[str], limit: int = 8) -> list[str]:
-    terms = ["прогноз", "предсказывает", "ожидает", "будет", "если", "к году"]
-    variants = list(dict.fromkeys([name, *aliases, transliterate(name)]))
+def make_discovery_queries(
+    name: str,
+    aliases: list[str],
+    limit: int = 32,
+    period_start: str | None = None,
+    period_end: str | None = None,
+) -> list[str]:
+    """Backward-compatible query string API; new callers should retain plan metadata."""
+    if period_start and period_end:
+        return [plan.query for plan in make_discovery_query_plans(name, aliases, period_start, period_end, limit)]
+    if limit <= 0:
+        return []
+    alias_variants = _name_alias_variants(name, aliases)
     queries: list[str] = []
-    for index, variant in enumerate(variants):
-        if index == 0:
-            queries.append(f'"{variant}" прогноз')
-            queries.append(f'"{variant}" предсказывает OR ожидает OR "будет"')
-            queries.append(f'"{variant}" интервью OR выступление OR прогноз')
-        else:
-            queries.append(f'"{variant}" прогноз OR предсказывает OR ожидает')
-        if len(queries) >= limit:
-            return queries[:limit]
-    # Keep generic temporal/predictive language in the query set when room allows.
-    for term in terms:
-        query = f'"{name}" "{term}"'
-        if query not in queries:
-            queries.append(query)
-        if len(queries) >= limit:
-            break
-    return queries[:limit]
+    for index in range(min(limit, len(DISCOVERY_GENRES) * max(1, len(alias_variants)))):
+        entity = _rotating_entity(name, alias_variants, index, min(limit, len(DISCOVERY_GENRES) * max(1, len(alias_variants))))
+        _, terms = DISCOVERY_GENRES[index % len(DISCOVERY_GENRES)]
+        queries.append(_bounded_discovery_query(entity, "", terms, name).strip())
+    return queries

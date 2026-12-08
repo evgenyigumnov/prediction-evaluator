@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from datetime import date
 
 from . import __version__
 from .config import AppConfig, load_config
-from .db import connect, create_or_resume_run, ensure_person, get_run, initialize, reset_stages
+from .db import connect, create_or_resume_run, ensure_person, get_run, initialize, reset_stages, set_person_death_date
 from .dedup import deduplicate_stage
 from .discovery import build_adapter
 from .llm import OpenAICompatibleClient
-from .pipeline import StreamingExtractor, StageIncomplete, discover_stage, extract_stage, ingest_stage
+from .pipeline import (
+    StreamingExtractor, StageIncomplete, discover_stage, extract_stage, ingest_stage,
+    youtube_discovery_needed,
+)
 from .report import write_report
 from .scoring import import_evidence_file, override_status, score_stage
 
@@ -35,6 +39,7 @@ def _add_common(parser: argparse.ArgumentParser, *, run: bool = True, person: bo
         parser.add_argument("--years", type=int, help="Inclusive calendar-year lookback period")
         parser.add_argument("--as-of", type=_date_arg, default=date.today().isoformat(), help="End date for the evaluation (default: today)")
         parser.add_argument("--aliases", default="", help="Optional alternate names separated by semicolons")
+        parser.add_argument("--death-date", type=_date_arg, help="Known date of death (YYYY-MM-DD), used only to validate statement dates")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -86,7 +91,7 @@ def _parser() -> argparse.ArgumentParser:
     override = sub.add_parser("override", help="Record a manual evaluation status override")
     _add_common(override, run=False, person=False)
     override.add_argument("--evaluation-id", required=True)
-    override.add_argument("--status", required=True, choices=["fulfilled", "partially_fulfilled", "not_fulfilled", "pending", "unclear", "not_verifiable"])
+    override.add_argument("--status", required=True, choices=["fulfilled", "partially_fulfilled", "not_fulfilled", "pending", "unclear", "not_verifiable", "insufficient_evidence"])
     override.add_argument("--reason", required=True)
     return parser
 
@@ -99,12 +104,22 @@ def _open(config: AppConfig):
 
 def _resolve_run(args: argparse.Namespace, connection):
     if getattr(args, "run_id", None):
-        return get_run(connection, args.run_id)
+        run = get_run(connection, args.run_id)
+        if getattr(args, "death_date", None):
+            set_person_death_date(connection, run["person_id"], args.death_date)
+        return run
     if not getattr(args, "person", None) or not getattr(args, "years", None):
         raise ValueError("Supply --run-id or both --person and --years")
     aliases = [item.strip() for item in args.aliases.split(";") if item.strip()]
-    person = ensure_person(connection, args.person, aliases)
-    run, _ = create_or_resume_run(connection, person, args.years, args.as_of, __version__)
+    person = ensure_person(connection, args.person, aliases, getattr(args, "death_date", None))
+    run, _ = create_or_resume_run(
+        connection,
+        person,
+        args.years,
+        args.as_of,
+        __version__,
+        refresh=bool(getattr(args, "refresh", False)),
+    )
     return run
 
 
@@ -115,9 +130,13 @@ def _doctor(config: AppConfig, skip_network: bool) -> int:
     print(f"Configuration: {config.config_file or 'defaults (no config.yaml found)'}")
     print(f"SQLite database: {config.path('database')}")
     print(f"LLM: {'configured' if config.llm_configured else 'not configured'}")
-    search_status = "built-in keyless provider chain available"
-    if config.search_configured:
-        search_status += "; custom JSON endpoint enabled as first choice"
+    search_status = "built-in public provider fallbacks available"
+    settings = config.section("search")
+    brave_env = str(settings.get("braveApiKeyEnv") or "BRAVE_SEARCH_API_KEY")
+    if config.search_configured and os.environ.get(brave_env):
+        search_status = f"Brave Search API enabled via {brave_env}; public providers remain as fallbacks"
+    if settings.get("endpoint"):
+        search_status += "; custom JSON endpoint enabled"
     print(f"Search: {search_status}")
     if not config.llm_configured:
         print("LLM readiness: configure llm.baseUrl and llm.model before extraction/scoring")
@@ -143,8 +162,7 @@ def _print_report(connection, run_id: str, config: AppConfig) -> None:
     print(f"Report: {path}")
 
 
-def _run_all(args: argparse.Namespace, config: AppConfig, connection) -> int:
-    run = _resolve_run(args, connection)
+def _run_all(args: argparse.Namespace, config: AppConfig, connection, run) -> int:
     run_id = run["id"]
     adapter = build_adapter(config)
     client = OpenAICompatibleClient(config)
@@ -159,7 +177,12 @@ def _run_all(args: argparse.Namespace, config: AppConfig, connection) -> int:
     ]
     for name, action in stages:
         current = get_run(connection, run_id)
-        if current[f"{name}_status"] == "complete" and not (name == "discover" and args.import_file):
+        skip_complete = current[f"{name}_status"] == "complete"
+        if skip_complete and name == "discover" and args.import_file:
+            skip_complete = False
+        if skip_complete and name == "discover" and youtube_discovery_needed(connection, current):
+            skip_complete = False
+        if skip_complete:
             continue
         printed_result = False
         try:
@@ -228,10 +251,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Updated report: {path}")
                 return 0
             run = _resolve_run(args, connection)
+            if args.command == "evaluate":
+                return _run_all(args, config, connection, run)
             adapter = build_adapter(config)
             client = OpenAICompatibleClient(config)
-            if args.command == "evaluate":
-                return _run_all(args, config, connection)
             if args.command == "discover":
                 count = discover_stage(connection, run, config, adapter, args.import_file)
                 print(f"Attached {count} source(s) to run {run['id']}")

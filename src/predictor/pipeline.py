@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import threading
@@ -16,13 +17,19 @@ from urllib.parse import urlsplit
 from .config import AppConfig
 from .concurrency import HostRequestLimiter
 from .db import attach_source, json_value, log_search, mark_stage, reset_stages, save_source, utc_now
-from .discovery import SearchAdapter, SearchResult, import_search_results, make_discovery_queries, search_with_provider
+from .discovery import (
+    MAX_YOUTUBE_VIDEOS_PER_RUN, SearchAdapter, SearchResult, import_search_results,
+    make_completeness_audit_queries, make_discovery_query_plans, person_video_search_queries,
+    search_with_provider, search_youtube_videos, youtube_video_id,
+)
 from .fetch import FetchError, fetch_url, is_youtube_url
 from .llm import LLMError, OpenAICompatibleClient
 from .normalize import (
-    date_overlaps_window,
+    date_interval,
     exact_quote_in_text,
     find_quote_span,
+    is_not_after,
+    normalize_deadline_date,
     parse_date,
     safe_path_part,
     sha256_text,
@@ -33,6 +40,19 @@ class StageIncomplete(RuntimeError):
     pass
 
 
+MAX_CONTEMPORANEOUS_PUBLICATION_LAG_DAYS = 90
+
+
+FORECAST_SPEECH_ACTS = {
+    "prediction", "conditional_prediction", "trend_prediction", "warning_prediction",
+}
+EXCLUDED_SPEECH_ACTS = {
+    "wish", "promise", "intention", "call_to_action", "threat", "rhetorical",
+    "evaluation", "current_or_past", "hypothetical", "warning_without_prediction", "uncertain",
+}
+ALL_SPEECH_ACTS = FORECAST_SPEECH_ACTS | EXCLUDED_SPEECH_ACTS
+
+
 def _save_search_results(
     connection: sqlite3.Connection,
     run: sqlite3.Row,
@@ -40,10 +60,7 @@ def _save_search_results(
     provider: str,
 ) -> int:
     added = 0
-    start, end = date.fromisoformat(run["period_start"]), date.fromisoformat(run["period_end"])
     for result in results:
-        if not date_overlaps_window(result.published_at, start, end):
-            continue
         try:
             source = save_source(
                 connection,
@@ -56,6 +73,13 @@ def _save_search_results(
                     "published_precision": result.published_precision,
                     "spoken_at": result.spoken_at,
                     "spoken_precision": result.spoken_precision,
+                    "spoken_date_confidence": result.spoken_date_confidence,
+                    "spoken_date_evidence": result.spoken_date_evidence,
+                    "source_genre": result.source_genre,
+                    "source_role": result.source_role,
+                    "authorship_status": result.authorship_status,
+                    "attribution": result.attribution,
+                    "attribution_confidence": result.attribution_confidence,
                     "source_type": _guess_source_type(result.url),
                     "transcript_source": result.transcript_url or None,
                 },
@@ -63,7 +87,13 @@ def _save_search_results(
             before = connection.execute(
                 "SELECT 1 FROM run_sources WHERE run_id=? AND source_id=?", (run["id"], source["id"])
             ).fetchone()
-            attach_source(connection, run["id"], source["id"], result.query, result.snippet)
+            attach_source(
+                connection, run["id"], source["id"], result.query, result.snippet,
+                discovery_purpose=result.discovery_purpose,
+                period_stratum=result.discovery_stratum,
+                discovery_genre=result.discovery_genre,
+                provider=result.provider or provider,
+            )
             if not before:
                 added += 1
         except ValueError as exc:
@@ -87,6 +117,51 @@ def _guess_source_type(url: str) -> str:
     return "web"
 
 
+def _attached_youtube_video_ids(connection: sqlite3.Connection, run_id: str) -> set[str]:
+    rows = connection.execute(
+        """SELECT s.url FROM run_sources rs JOIN sources s ON s.id=rs.source_id
+           WHERE rs.run_id=?""",
+        (run_id,),
+    ).fetchall()
+    return {video_id for row in rows if (video_id := youtube_video_id(row["url"]))}
+
+
+def youtube_discovery_needed(connection: sqlite3.Connection, run: sqlite3.Row) -> bool:
+    """Whether a completed discovery stage still needs its bounded YouTube pass."""
+    if len(_attached_youtube_video_ids(connection, run["id"])) >= MAX_YOUTUBE_VIDEOS_PER_RUN:
+        return False
+    person = connection.execute("SELECT full_name FROM people WHERE id=?", (run["person_id"],)).fetchone()
+    queries = person_video_search_queries(person["full_name"]) if person else []
+    if not queries:
+        return False
+    placeholders = ",".join("?" for _ in queries)
+    completed = int(connection.execute(
+        f"""SELECT COUNT(DISTINCT query) FROM search_log WHERE run_id=?
+            AND provider='youtube-yt-dlp' AND status='complete' AND query IN ({placeholders})""",
+        (run["id"], *queries),
+    ).fetchone()[0])
+    return completed < len(queries)
+
+
+def _cap_youtube_results(
+    results: list[SearchResult],
+    existing_video_ids: set[str],
+) -> tuple[list[SearchResult], set[str]]:
+    """Keep all non-YouTube results and only unique YouTube IDs up to the run cap."""
+    seen = set(existing_video_ids)
+    kept: list[SearchResult] = []
+    for result in results:
+        video_id = youtube_video_id(result.url)
+        if video_id is None:
+            kept.append(result)
+            continue
+        if video_id in seen or len(seen) >= MAX_YOUTUBE_VIDEOS_PER_RUN:
+            continue
+        seen.add(video_id)
+        kept.append(result)
+    return kept, seen
+
+
 def discover_stage(
     connection: sqlite3.Connection,
     run: sqlite3.Row,
@@ -94,7 +169,10 @@ def discover_stage(
     adapter: SearchAdapter | None,
     import_file: str | None = None,
 ) -> int:
-    if run["discover_status"] == "complete" and not import_file:
+    person = connection.execute("SELECT * FROM people WHERE id=?", (run["person_id"],)).fetchone()
+    youtube_queries = person_video_search_queries(person["full_name"]) if person else []
+    attached_youtube_ids = _attached_youtube_video_ids(connection, run["id"])
+    if run["discover_status"] == "complete" and not import_file and not youtube_discovery_needed(connection, run):
         return connection.execute("SELECT COUNT(*) FROM run_sources WHERE run_id=?", (run["id"],)).fetchone()[0]
     results: list[SearchResult] = []
     imported_count = 0
@@ -110,13 +188,25 @@ def discover_stage(
         imported_count = len(imported)
         log_search(connection, run["id"], f"import:{import_path.name}", "file-import", "discovery", imported_count, "complete")
     if adapter:
-        person = connection.execute("SELECT * FROM people WHERE id=?", (run["person_id"],)).fetchone()
         aliases = json_value(person["aliases_json"], [])
-        queries = make_discovery_queries(
+        pipeline_settings = config.section("pipeline")
+        plans = make_discovery_query_plans(
             person["full_name"],
             [str(item) for item in aliases],
-            int(config.section("pipeline").get("maxSearchQueries", 8)),
+            run["period_start"],
+            run["period_end"],
+            max(1, int(pipeline_settings.get("maxSearchQueries", 32))),
+            max(1, int(pipeline_settings.get("discoveryStratumYears", 5))),
         )
+        if bool(pipeline_settings.get("includeCompletenessAudit", False)):
+            plans.extend(make_completeness_audit_queries(
+                person["full_name"],
+                [str(item) for item in aliases],
+                run["period_start"],
+                run["period_end"],
+                max(0, int(pipeline_settings.get("maxCompletenessAuditQueries", 8))),
+                max(1, int(pipeline_settings.get("discoveryStratumYears", 5))),
+            ))
         workers = max(1, int(config.section("pipeline").get("discoveryWorkers", 4)))
         fallback_lock = threading.Lock()
 
@@ -128,18 +218,50 @@ def discover_stage(
                 return [], getattr(adapter, "last_provider", adapter.provider), str(exc)
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="discovery-search") as pool:
-            futures = {pool.submit(search_one, query): query for query in queries}
+            futures = {pool.submit(search_one, plan.query): plan for plan in plans}
             found_by_query: dict[str, tuple[list[SearchResult], str, str | None]] = {}
             for future in futures:
-                found_by_query[futures[future]] = future.result()
-        for query in queries:
+                found_by_query[futures[future].query] = future.result()
+        for plan in plans:
+            query = plan.query
             found, provider, error = found_by_query[query]
             if error:
                 errors.append(f"{query}: {error}")
-                log_search(connection, run["id"], query, provider, "discovery", 0, "failed", error)
+                log_search(
+                    connection, run["id"], query, provider, plan.purpose, 0, "failed", error,
+                    plan.period_stratum, plan.genre,
+                )
             else:
+                for result in found:
+                    result.discovery_purpose = plan.purpose
+                    result.discovery_stratum = plan.period_stratum
+                    result.discovery_genre = plan.genre
                 results.extend(found)
-                log_search(connection, run["id"], query, provider, "discovery", len(found), "complete")
+                log_search(
+                    connection, run["id"], query, provider, plan.purpose, len(found), "complete",
+                    period_stratum=plan.period_stratum, query_genre=plan.genre,
+                )
+    # Search results from imports and ordinary web providers count toward the
+    # same per-run YouTube ceiling as the dedicated yt-dlp search.
+    results, seen_youtube_ids = _cap_youtube_results(results, attached_youtube_ids)
+    if adapter and len(seen_youtube_ids) < MAX_YOUTUBE_VIDEOS_PER_RUN:
+        remaining = MAX_YOUTUBE_VIDEOS_PER_RUN - len(seen_youtube_ids)
+        youtube_results, youtube_counts, youtube_errors = search_youtube_videos(
+            person["full_name"],
+            limit=remaining,
+            excluded_video_ids=seen_youtube_ids,
+        )
+        results.extend(youtube_results)
+        for query in youtube_queries:
+            if query in youtube_errors:
+                error = youtube_errors[query]
+                errors.append(f"{query}: {error}")
+                log_search(connection, run["id"], query, "youtube-yt-dlp", "discovery", 0, "failed", error)
+            else:
+                log_search(
+                    connection, run["id"], query, "youtube-yt-dlp", "discovery",
+                    youtube_counts.get(query, 0), "complete", query_genre="youtube",
+                )
     if not adapter and not import_file:
         message = "No search adapter was supplied. Enable the built-in provider chain or provide --import-file with JSONL/CSV results."
         mark_stage(connection, run["id"], "discover", "incomplete", message)
@@ -326,18 +448,325 @@ def _chunks(text: str, size: int, overlap: int):
 
 
 def _validate_extraction(value: dict[str, Any]) -> None:
-    if not isinstance(value.get("forecasts"), list):
+    forecasts = value.get("forecasts")
+    if not isinstance(forecasts, list):
         raise ValueError("JSON response must have a forecasts array")
+    excluded = value.get("excluded_statements")
+    if not isinstance(excluded, list):
+        raise ValueError("JSON response must have an excluded_statements array")
+    groups: dict[str, dict[str, Any]] = {}
+    for position, item in enumerate(forecasts, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"forecast item {position} must be an object")
+        for key in ("parent_statement_id", "parent_quote", "atomic_id", "component_index", "summary", "quote", "expected_outcome", "speech_act"):
+            if not str(item.get(key) or "").strip():
+                raise ValueError(f"forecast item {position} requires non-empty {key}")
+        speech_act = str(item["speech_act"]).strip().lower()
+        if speech_act not in FORECAST_SPEECH_ACTS:
+            raise ValueError(f"forecast item {position} has non-predictive speech_act {speech_act!r}")
+        forecast_type = str(item.get("forecast_type") or "forecast").strip().lower()
+        if forecast_type not in {"forecast", "conditional_scenario", "warning", "trend"}:
+            raise ValueError(f"forecast item {position} has unsupported forecast_type {forecast_type!r}")
+        parent_id = str(item["parent_statement_id"]).strip()
+        parent_quote = " ".join(str(item["parent_quote"]).split())
+        context = " ".join(str(item.get("parent_context") or "").split())
+        atomic_id = str(item["atomic_id"]).strip()
+        try:
+            component_index = int(item["component_index"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"forecast item {position} component_index must be a positive integer") from exc
+        if component_index < 1:
+            raise ValueError(f"forecast item {position} component_index must be a positive integer")
+        dependencies = item.get("dependencies", [])
+        if not isinstance(dependencies, list):
+            raise ValueError(f"forecast item {position} dependencies must be an array")
+        group = groups.setdefault(parent_id, {
+            "quote": parent_quote, "context": context, "ids": set(), "indices": set(),
+            "signatures": set(), "atomic_texts": set(), "dependencies": [],
+        })
+        if group["quote"] != parent_quote or group["context"] != context:
+            raise ValueError(f"parent metadata differs across components for {parent_id!r}")
+        if atomic_id in group["ids"]:
+            raise ValueError(f"duplicate atomic_id {atomic_id!r} in parent {parent_id!r}")
+        if component_index in group["indices"]:
+            raise ValueError(f"duplicate component_index {component_index} in parent {parent_id!r}")
+        signature = "|".join(
+            " ".join(str(item.get(key) or "").casefold().split())
+            for key in ("subject", "expected_outcome", "condition", "geography", "quantitative_parameters", "deadline")
+        )
+        if signature in group["signatures"]:
+            raise ValueError(f"duplicate atomic assertion in parent {parent_id!r}")
+        group["ids"].add(atomic_id)
+        group["indices"].add(component_index)
+        group["signatures"].add(signature)
+        group["atomic_texts"].update(
+            re.sub(r"[\W_]+", "", str(item.get(key) or "").casefold())
+            for key in ("summary", "expected_outcome")
+        )
+        item_dependencies: set[tuple[str, str]] = set()
+        for dependency in dependencies:
+            if not isinstance(dependency, dict):
+                raise ValueError(f"forecast item {position} dependency must be an object")
+            target = str(dependency.get("component_id") or "").strip()
+            relation = str(dependency.get("relation") or "").strip().lower()
+            if not target or target == atomic_id:
+                raise ValueError(f"forecast item {position} dependency must reference another atomic_id")
+            if relation not in {"conditional_on", "caused_by", "causes", "consequence_of", "enables", "depends_on"}:
+                raise ValueError(f"forecast item {position} has unsupported dependency relation {relation!r}")
+            if (target, relation) in item_dependencies:
+                raise ValueError(f"forecast item {position} repeats dependency {target!r}/{relation!r}")
+            item_dependencies.add((target, relation))
+            group["dependencies"].append((atomic_id, target))
+    for parent_id, group in groups.items():
+        compact_parent = re.sub(r"[\W_]+", "", group["quote"].casefold())
+        if len(group["ids"]) > 1 and compact_parent in group["atomic_texts"]:
+            raise ValueError(f"parent utterance was also returned as an atomic child in {parent_id!r}")
+        for source_id, target_id in group["dependencies"]:
+            if target_id not in group["ids"]:
+                raise ValueError(f"dependency {source_id!r} references unknown atomic_id {target_id!r} in {parent_id!r}")
+
+    for position, item in enumerate(excluded, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"excluded statement {position} must be an object")
+        for key in ("quote", "speech_act", "exclusion_reason"):
+            if not str(item.get(key) or "").strip():
+                raise ValueError(f"excluded statement {position} requires non-empty {key}")
+        speech_act = str(item["speech_act"]).strip().lower()
+        if speech_act not in EXCLUDED_SPEECH_ACTS:
+            raise ValueError(f"excluded statement {position} has unsupported speech_act {speech_act!r}")
+        attribution = str(item.get("attribution") or "unclear").strip().lower()
+        if attribution not in {"self", "interview_answer", "other", "unclear"}:
+            raise ValueError(f"excluded statement {position} has unsupported attribution {attribution!r}")
 
 
 def _prompt(name: str) -> str:
     return (Path(__file__).parent / "prompts" / name).read_text(encoding="utf-8")
 
 
-def _source_fallback_date(source: sqlite3.Row) -> tuple[str | None, str]:
-    if source["spoken_at"]:
-        return source["spoken_at"], source["spoken_precision"] or "unknown"
-    return None, "unknown"
+def _source_fallback_date(source: sqlite3.Row | dict[str, Any], death_date: str | None = None) -> tuple[str | None, str, float, dict[str, Any]]:
+    """Use imported speech-date metadata only when quoted in fetched source text.
+
+    Search-provider metadata is an untrusted lead. Its evidence must state the
+    candidate date and occur verbatim in the fetched source text before it can
+    establish a statement date.
+    """
+    spoken_at = source["spoken_at"]
+    confidence = source["spoken_date_confidence"]
+    raw_evidence = str(source["spoken_date_evidence"] or "").strip()
+    evidence_basis = "source_text_quote"
+    evidence_quote = raw_evidence
+    provenance = ""
+    # Trusted imported provenance is opt-in JSON: {basis, quote, provenance}.
+    # The quote is still checked against both the candidate date and fetched text.
+    try:
+        imported_evidence = json.loads(raw_evidence)
+    except (TypeError, json.JSONDecodeError):
+        imported_evidence = None
+    if isinstance(imported_evidence, dict):
+        evidence_basis = str(imported_evidence.get("basis") or "source_text_quote")
+        evidence_quote = str(imported_evidence.get("quote") or "").strip()
+        provenance = str(imported_evidence.get("provenance") or "").strip()
+    precision = source["spoken_precision"] or "unknown"
+    if isinstance(source, dict):
+        text_content = str(source.get("text_content") or "")
+    else:
+        text_content = str(source["text_content"] or "") if "text_content" in source.keys() else ""
+    quote_is_valid = bool(
+        spoken_at and isinstance(confidence, (int, float)) and confidence >= 0.8
+        and evidence_quote and text_content
+        and evidence_basis in {"source_text_quote", "authenticated_primary_artifact"}
+        and (evidence_basis != "authenticated_primary_artifact" or provenance)
+        and _date_evidence_matches(str(spoken_at), precision, evidence_quote)
+        and exact_quote_in_text(evidence_quote, text_content)
+    )
+    candidate_evidence = {
+        "status": "unverified_statement_date_candidate",
+        "candidate_date": spoken_at,
+        "candidate_precision": precision,
+        "candidate_evidence": evidence_quote or None,
+        "source_url": source["url"],
+        "source_title": source["title"],
+        "source_publication_date": source["published_at"],
+    }
+    if not spoken_at:
+        return None, "unknown", 0.0, {
+            "status": "unknown",
+            "reason": "No statement-date candidate or supporting evidence was supplied.",
+        }
+    if death_date and not is_not_after(spoken_at, death_date):
+        return None, "unknown", 0.0, {
+            **candidate_evidence, "status": "rejected_after_death", "death_date": death_date,
+        }
+    authenticated_primary = evidence_basis == "authenticated_primary_artifact" and bool(provenance)
+    contemporaneous = _contemporaneous_statement_date(str(spoken_at), precision, source["published_at"])
+    quote_has_statement_context = _date_quote_has_statement_context(evidence_quote)
+    if quote_is_valid and (
+        authenticated_primary or (contemporaneous and quote_has_statement_context)
+    ):
+        return spoken_at, precision, float(confidence), {
+            "basis": evidence_basis if authenticated_primary else "contemporaneous_source_quote",
+            "quote": evidence_quote,
+            "provenance": provenance or None, "imported_spoken_date": True,
+            "source_url": source["url"], "source_title": source["title"],
+            "source_publication_date": source["published_at"],
+        }
+    return None, "unknown", 0.4, {
+        **candidate_evidence,
+        "reason": (
+            "Imported date metadata needs a matching quote and contemporaneous publication "
+            "(within 90 days at day/month precision; same publication year at year precision), "
+            "or authenticated primary-artifact provenance."
+        ),
+    }
+
+
+def _contemporaneous_statement_date(statement_date: str, statement_precision: str, publication_date: str | None) -> bool:
+    """Check that ordinary source publication corroborates the candidate date.
+
+    Year-only dates are comparable only within the same calendar year. For day
+    or month precision, publication must be at/after the whole statement-date
+    interval and no more than 90 days after its earliest possible date.
+    """
+    parsed_statement, parsed_statement_precision = parse_date(statement_date)
+    parsed_publication, publication_precision = parse_date(publication_date)
+    if (
+        not parsed_statement or not parsed_publication
+        or parsed_statement_precision != statement_precision
+        or not publication_precision
+    ):
+        return False
+    if statement_precision == "year" or publication_precision == "year":
+        return parsed_statement[:4] == parsed_publication[:4]
+    statement_interval = date_interval(parsed_statement)
+    publication_interval = date_interval(parsed_publication)
+    if not statement_interval or not publication_interval:
+        return False
+    statement_start, statement_end = statement_interval
+    publication_start, publication_end = publication_interval
+    if (
+        statement_precision == "day" and publication_precision == "day"
+        and statement_start == publication_start
+    ):
+        return True
+    # Overlapping coarse intervals cannot establish which date came first.
+    if statement_end >= publication_start:
+        return False
+    latest_possible_lag = (publication_end - statement_start).days
+    return 0 <= latest_possible_lag <= MAX_CONTEMPORANEOUS_PUBLICATION_LAG_DAYS
+
+
+def _date_quote_has_statement_context(quote: str) -> bool:
+    """Require wording that ties a date to an utterance, not a page date."""
+    folded = quote.casefold()
+    utterance_markers = (
+        "said", "stated", "spoke", "interview", "recorded", "recording",
+        "speech", "address", "statement", "transcript", "broadcast", "predicted",
+        "forecast", "told", "remarks", "conference", "held on", "delivered on",
+        "\u0441\u043a\u0430\u0437", "\u0437\u0430\u044f\u0432",
+        "\u0432\u044b\u0441\u0442\u0443\u043f", "\u0438\u043d\u0442\u0435\u0440\u0432\u044c\u044e",
+        "\u0437\u0430\u043f\u0438\u0441", "\u0441\u0442\u0435\u043d\u043e\u0433\u0440\u0430\u043c",
+        "\u0440\u0435\u0447",
+    )
+    return any(marker in folded for marker in utterance_markers)
+
+
+def _date_evidence_matches(value: str, precision: str, evidence: str) -> bool:
+    if not evidence:
+        return False
+    parsed, parsed_precision = parse_date(value)
+    if not parsed or parsed_precision != precision:
+        return False
+    if precision == "year":
+        return bool(re.search(rf"(?<!\d){re.escape(parsed)}(?!\d)", evidence))
+    if precision == "month":
+        year, month = map(int, parsed.split("-"))
+        month_names = {
+            1: ("january", "\u044f\u043d\u0432\u0430\u0440"), 2: ("february", "\u0444\u0435\u0432\u0440\u0430\u043b"),
+            3: ("march", "\u043c\u0430\u0440\u0442"), 4: ("april", "\u0430\u043f\u0440\u0435\u043b"),
+            5: ("may", "\u043c\u0430\u044f", "\u043c\u0430\u0439"), 6: ("june", "\u0438\u044e\u043d"),
+            7: ("july", "\u0438\u044e\u043b"), 8: ("august", "\u0430\u0432\u0433\u0443\u0441\u0442"),
+            9: ("september", "\u0441\u0435\u043d\u0442\u044f\u0431\u0440"), 10: ("october", "\u043e\u043a\u0442\u044f\u0431\u0440"),
+            11: ("november", "\u043d\u043e\u044f\u0431\u0440"), 12: ("december", "\u0434\u0435\u043a\u0430\u0431\u0440"),
+        }
+        return bool(re.search(rf"(?<!\d){year:04d}[-/.]{month:02d}(?!\d)", evidence)) or (
+            bool(re.search(rf"(?<!\d){year:04d}(?!\d)", evidence))
+            and any(name in evidence.casefold() for name in month_names[month])
+        )
+    day = date.fromisoformat(parsed)
+    numeric_forms = (day.strftime("%Y-%m-%d"), day.strftime("%d.%m.%Y"), day.strftime("%d/%m/%Y"), day.strftime("%Y/%m/%d"))
+    return any(form in evidence for form in numeric_forms)
+
+
+def _legacy_speech_act(item: dict[str, Any]) -> str:
+    speech_act = str(item.get("speech_act") or "").strip().lower()
+    if speech_act:
+        return speech_act
+    # Compatibility for saved extraction payloads produced before speech-act
+    # classification became explicit. New LLM responses are validated above.
+    forecast_type = str(item.get("forecast_type") or "forecast").strip().lower()
+    return {
+        "conditional_scenario": "conditional_prediction",
+        "trend": "trend_prediction",
+        "warning": "warning_prediction",
+        "wish": "wish",
+        "opinion": "evaluation",
+    }.get(forecast_type, "prediction")
+
+
+def _persist_excluded_statement(
+    connection: sqlite3.Connection,
+    run: sqlite3.Row,
+    source: sqlite3.Row | dict[str, Any],
+    fragment: str,
+    chunk_start: int,
+    item: dict[str, Any],
+    prompt_version: str,
+    model: str,
+    raw: str,
+    item_number: int,
+) -> None:
+    quote = str(item.get("quote") or "").strip()
+    if not quote or not exact_quote_in_text(quote, fragment):
+        raise ValueError(f"Excluded statement quote is not an exact source-fragment quote: {quote[:120]!r}")
+    parent_quote = " ".join(str(item.get("parent_quote") or quote).split())
+    parent_context = " ".join(str(item.get("parent_context") or "").split())
+    if not exact_quote_in_text(parent_quote, fragment):
+        raise ValueError(f"Excluded parent quote is not an exact source-fragment quote: {parent_quote[:120]!r}")
+    if parent_context and not exact_quote_in_text(parent_context, fragment):
+        raise ValueError(f"Excluded parent context is not an exact source-fragment quote: {parent_context[:120]!r}")
+    speech_act = _legacy_speech_act(item)
+    if speech_act not in EXCLUDED_SPEECH_ACTS:
+        raise ValueError(f"Excluded statement has unsupported speech_act {speech_act!r}")
+    attribution = str(item.get("attribution") or "unclear").strip().lower()
+    if attribution not in {"self", "interview_answer", "other", "unclear"}:
+        attribution = "unclear"
+    span = find_quote_span(quote, str(source["text_content"]), chunk_start)
+    locator = str(item.get("locator") or "").strip()
+    if not locator or locator.casefold() == "unknown":
+        locator = f"characters {span[0]}-{span[1]}" if span else f"fragment characters {chunk_start}-{chunk_start + len(fragment)}"
+    parent_statement_id = str(item.get("parent_statement_id") or f"excluded-{item_number}").strip()
+    normalized = {
+        **item,
+        "quote": quote,
+        "parent_statement_id": parent_statement_id,
+        "parent_quote": parent_quote,
+        "parent_context": parent_context,
+        "speech_act": speech_act,
+        "attribution": attribution,
+    }
+    connection.execute(
+        """INSERT OR IGNORE INTO excluded_statements(
+           id, person_id, run_id, source_id, parent_statement_id, parent_quote, parent_context,
+           quote, summary, locator, speech_act, exclusion_reason, attribution, extraction_json,
+           extraction_raw, prompt_version, model, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            uuid.uuid4().hex, run["person_id"], run["id"], source["id"], parent_statement_id,
+            parent_quote, parent_context, quote, str(item.get("summary") or "").strip() or None,
+            locator, speech_act, str(item.get("exclusion_reason") or "Excluded as a non-predictive speech act."),
+            attribution, json.dumps(normalized, ensure_ascii=False), raw, prompt_version, model, utc_now(),
+        ),
+    )
 
 
 def extract_stage(
@@ -365,7 +794,8 @@ def extract_stage(
     rows = connection.execute(
         """SELECT s.*, st.text_content, st.extractor, rs.status AS run_source_status
            FROM run_sources rs JOIN sources s ON s.id=rs.source_id
-           JOIN source_texts st ON st.source_id=s.id WHERE rs.run_id=? AND rs.status != 'extracted'"""
+           JOIN source_texts st ON st.source_id=s.id WHERE rs.run_id=? AND rs.status != 'extracted'
+           AND COALESCE(rs.discovery_purpose, 'unknown') != 'completeness_audit'"""
         + source_filter
         + " ORDER BY s.published_at, s.id",
         parameters,
@@ -375,7 +805,8 @@ def extract_stage(
     settings = config.section("pipeline")
     chunk_size = int(settings.get("chunkChars", 18_000))
     overlap = int(settings.get("chunkOverlap", 1_000))
-    person_name = connection.execute("SELECT full_name FROM people WHERE id=?", (run["person_id"],)).fetchone()[0]
+    person = connection.execute("SELECT full_name, death_date FROM people WHERE id=?", (run["person_id"],)).fetchone()
+    person_name = person["full_name"]
     accepted = failures = 0
     workers = max(1, int(settings.get("extractWorkers", 1)))
     row_iterator = iter(rows)
@@ -391,6 +822,7 @@ def extract_stage(
                 _extract_source_worker,
                 dict(source), person_name, run["period_start"], run["period_end"],
                 prompt, chunk_size, overlap, client,
+                death_date=person["death_date"],
             )
             futures[future] = source
             return True
@@ -437,10 +869,12 @@ def _extract_source_worker(
     chunk_size: int,
     overlap: int,
     client: OpenAICompatibleClient,
+    *,
+    death_date: str | None = None,
 ) -> dict[str, Any]:
-    start_date, end_date = date.fromisoformat(period_start), date.fromisoformat(period_end)
-    if not date_overlaps_window(source["published_at"], start_date, end_date):
-        return {"outside_period": True, "chunks": [], "error": None}
+    # The source publication date does not date the quoted speech. Archives and
+    # retrospective articles remain candidates; extracted statement dates are
+    # independently checked against their own evidence and the research window.
     chunks: list[dict[str, Any]] = []
     try:
         for chunk_start, chunk_end, fragment in _chunks(source["text_content"], chunk_size, overlap):
@@ -450,6 +884,10 @@ def _extract_source_worker(
                     "source_title": source["title"],
                     "source_author": source["author"],
                     "publication_date": source["published_at"],
+                    "source_spoken_date": source.get("spoken_at"),
+                    "source_spoken_date_confidence": source.get("spoken_date_confidence"),
+                    "source_spoken_date_evidence": source.get("spoken_date_evidence"),
+                    "author_death_date": death_date,
                     "text_character_range": [chunk_start, chunk_end],
                     "source_fragment": fragment,
                 },
@@ -503,7 +941,13 @@ def _persist_extraction_result(
                request_json, response_raw, status, created_at) VALUES (?, 'extract', ?, ?, ?, ?, ?, 'complete', ?)""",
             (run["id"], source["id"], prompt_version, chunk["model"], chunk["user"], chunk["raw"], utc_now()),
         )
-        for item in chunk["value"]["forecasts"]:
+        for excluded_number, excluded_item in enumerate(chunk["value"].get("excluded_statements", []), start=1):
+            if isinstance(excluded_item, dict):
+                _persist_excluded_statement(
+                    connection, run, source, fragment, chunk_start, excluded_item,
+                    prompt_version, chunk["model"], chunk["raw"], excluded_number,
+                )
+        for item_number, item in enumerate(chunk["value"]["forecasts"], start=1):
             if not isinstance(item, dict):
                 continue
             summary = str(item.get("summary") or "").strip()
@@ -512,19 +956,133 @@ def _persist_extraction_result(
             if not summary or not quote or attribution not in {"self", "interview_answer"}:
                 continue
             if not exact_quote_in_text(quote, fragment):
-                continue
+                raise ValueError(f"Atomic forecast quote is not an exact source-fragment quote: {quote[:120]!r}")
+            parent_statement_id = str(item.get("parent_statement_id") or f"legacy-{item_number}").strip()
+            parent_quote = " ".join(str(item.get("parent_quote") or quote).split())
+            parent_context = " ".join(str(item.get("parent_context") or "").split())
+            atomic_id = str(item.get("atomic_id") or item.get("component_id") or f"atomic-{item_number}").strip()
+            try:
+                atomic_index = int(item.get("component_index") or item.get("atomic_index") or item_number)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid atomic component index in extraction item {item_number}") from exc
+            if not parent_statement_id or not parent_quote or not atomic_id or atomic_index < 1:
+                raise ValueError(f"Invalid parent or atomic metadata in extraction item {item_number}")
+            if not exact_quote_in_text(parent_quote, fragment):
+                raise ValueError(f"Parent statement quote is not an exact source-fragment quote: {parent_quote[:120]!r}")
+            if parent_context and not exact_quote_in_text(parent_context, fragment):
+                raise ValueError(f"Parent context is not an exact source-fragment quote: {parent_context[:120]!r}")
+            dependencies = item.get("dependencies") or []
+            if not isinstance(dependencies, list):
+                raise ValueError(f"Dependencies for extraction item {item_number} must be an array")
+            # Older saved/manual extraction objects have no parent metadata. They
+            # remain one atomic assertion each; newly generated LLM output is
+            # required to carry the complete schema by _validate_extraction.
             topic = str(item.get("topic") or "other").strip().lower()
             if topic not in {"politics", "economy", "international_relations", "society", "technology", "environment", "other"}:
                 topic = "other"
             forecast_type = str(item.get("forecast_type") or "forecast").strip().lower()
             if forecast_type not in {"forecast", "conditional_scenario", "warning", "wish", "trend", "opinion"}:
                 forecast_type = "forecast"
-            if forecast_type in {"wish", "opinion"}:
+            speech_act = _legacy_speech_act(item)
+            if speech_act in EXCLUDED_SPEECH_ACTS:
+                excluded_item = {
+                    **item,
+                    "parent_statement_id": parent_statement_id,
+                    "parent_quote": parent_quote,
+                    "parent_context": parent_context,
+                    "quote": quote,
+                    "speech_act": speech_act if speech_act in EXCLUDED_SPEECH_ACTS else ("wish" if forecast_type == "wish" else "evaluation"),
+                    "exclusion_reason": item.get("exclusion_reason") or "Classified as a non-predictive speech act.",
+                    "attribution": attribution,
+                }
+                _persist_excluded_statement(
+                    connection, run, source, fragment, chunk_start, excluded_item,
+                    prompt_version, chunk["model"], chunk["raw"], item_number,
+                )
                 continue
-            forecast_date, precision = parse_date(item.get("forecast_date"))
-            if not forecast_date:
-                forecast_date, precision = _source_fallback_date(source)  # type: ignore[arg-type]
-            deadline, _ = parse_date(item.get("deadline"))
+            if speech_act not in FORECAST_SPEECH_ACTS:
+                raise ValueError(f"Forecast item has unsupported speech_act {speech_act!r}")
+            geography = " ".join(str(item.get("geography") or "").split())
+            quantitative = item.get("quantitative_parameters") or ""
+            if isinstance(quantitative, (dict, list)):
+                quantitative = json.dumps(quantitative, ensure_ascii=False, sort_keys=True)
+            else:
+                quantitative = " ".join(str(quantitative).split())
+            person_row = connection.execute("SELECT death_date FROM people WHERE id=?", (run["person_id"],)).fetchone()
+            death_date = person_row["death_date"] if person_row else None
+            candidate_date, candidate_precision = parse_date(item.get("statement_date") or item.get("forecast_date"))
+            date_quote = str(item.get("date_evidence") or "").strip()
+            statement_date: str | None = None
+            statement_precision = "unknown"
+            date_confidence = 0.0
+            candidate_quote_valid = bool(
+                candidate_date and date_quote
+                and exact_quote_in_text(date_quote, str(source["text_content"]))
+                and _date_evidence_matches(candidate_date, candidate_precision, date_quote)
+            )
+            candidate_rejected_after_death = bool(
+                candidate_date and death_date and not is_not_after(candidate_date, death_date)
+            )
+            candidate_contemporaneous = bool(
+                candidate_quote_valid
+                and _contemporaneous_statement_date(candidate_date, candidate_precision, source["published_at"])
+                and _date_quote_has_statement_context(date_quote)
+            )
+            if candidate_contemporaneous and not candidate_rejected_after_death:
+                statement_date, statement_precision, date_confidence = candidate_date, candidate_precision, 0.95
+                date_evidence_value: dict[str, Any] = {
+                    "basis": "contemporaneous_source_quote", "quote": date_quote,
+                    "source_url": source["url"], "source_publication_date": source["published_at"],
+                }
+            else:
+                statement_date, statement_precision, date_confidence, date_evidence_value = _source_fallback_date(source, death_date)
+                if candidate_date:
+                    if candidate_rejected_after_death:
+                        candidate_status = "rejected_after_death"
+                        date_confidence = 0.0 if not statement_date else date_confidence
+                    elif candidate_quote_valid:
+                        candidate_status = "unverified_retrospective_candidate"
+                        if not statement_date:
+                            date_confidence = min(date_confidence, 0.4)
+                    else:
+                        candidate_status = "unverified_extraction_candidate"
+                        if not statement_date:
+                            date_confidence = min(date_confidence, 0.4)
+                    verified_source_date_evidence = date_evidence_value
+                    date_evidence_value = {
+                        **(verified_source_date_evidence if statement_date else {}),
+                        "status": candidate_status if not statement_date else "verified_source_date_with_unverified_extraction_candidate",
+                        "candidate_status": candidate_status,
+                        "candidate_date": candidate_date, "candidate_precision": candidate_precision,
+                        "candidate_evidence": date_quote,
+                        "verified_source_date_evidence": verified_source_date_evidence,
+                        "source_url": source["url"], "source_publication_date": source["published_at"],
+                    }
+            if statement_date and death_date and not is_not_after(statement_date, death_date):
+                date_evidence_value = {
+                    "status": "rejected_after_death", "candidate_date": statement_date,
+                    "death_date": death_date, "prior_evidence": date_evidence_value,
+                }
+                statement_date, statement_precision, date_confidence = None, "unknown", 0.0
+            if not statement_date:
+                statement_precision = "unknown"
+            statement_interval = date_interval(statement_date) if statement_date else None
+            window_start = date.fromisoformat(run["period_start"])
+            window_end = date.fromisoformat(run["period_end"])
+            if statement_interval and date_confidence >= 0.8 and (
+                statement_interval[1] < window_start or statement_interval[0] > window_end
+            ):
+                # Search stratum and publication date are not speech dates. Only
+                # a verified utterance date can exclude an atom from this run.
+                continue
+            deadline = " ".join(str(item.get("deadline") or "").split())
+            horizon = " ".join(str(item.get("horizon") or "").split())
+            deadline_date = normalize_deadline_date(
+                statement_date if date_confidence >= 0.8 else None,
+                statement_precision if date_confidence >= 0.8 else "unknown",
+                deadline,
+                horizon,
+            )
             source_span = find_quote_span(quote, source["text_content"], chunk_start)
             if source_span:
                 source_start, source_end = source_span
@@ -547,22 +1105,66 @@ def _persist_extraction_result(
             ).fetchone()
             if exists:
                 continue
+            parent_span = find_quote_span(parent_quote, source["text_content"], chunk_start)
+            if parent_span:
+                parent_start, parent_end = parent_span
+                group_locator = f"characters {parent_start}-{parent_end}"
+            else:
+                group_locator = f"fragment characters {chunk_start}-{chunk_end}"
+            group_id = uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"{run['id']}|{source['id']}|{chunk_start}|{parent_statement_id}",
+            ).hex
+            group_json = json.dumps(
+                {"parent_statement_id": parent_statement_id, "parent_quote": parent_quote, "parent_context": parent_context},
+                ensure_ascii=False,
+            )
+            connection.execute(
+                """INSERT OR IGNORE INTO forecast_groups(
+                   id, person_id, run_id, source_id, parent_statement_id, chunk_start, chunk_end,
+                   parent_quote, parent_context, locator, raw_fragment, extraction_json,
+                   extraction_raw, prompt_version, model, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (group_id, run["person_id"], run["id"], source["id"], parent_statement_id,
+                 chunk_start, chunk_end, parent_quote, parent_context, group_locator, fragment,
+                 group_json, chunk["raw"], prompt_version, chunk["model"], utc_now()),
+            )
+            stored_group = connection.execute(
+                "SELECT parent_quote, parent_context FROM forecast_groups WHERE id=?", (group_id,)
+            ).fetchone()
+            if not stored_group or stored_group["parent_quote"] != parent_quote or stored_group["parent_context"] != parent_context:
+                raise ValueError(f"Parent metadata changed for stable extraction group {parent_statement_id!r}")
             normalized_item = {
                 **item,
                 "summary": summary,
                 "quote": quote,
-                "forecast_date": forecast_date,
-                "date_precision": precision,
+                "parent_statement_id": parent_statement_id,
+                "parent_quote": parent_quote,
+                "parent_context": parent_context,
+                "atomic_id": atomic_id,
+                "component_index": atomic_index,
+                "dependencies": dependencies,
+                "statement_date": statement_date,
+                "statement_date_precision": statement_precision,
+                "forecast_date": statement_date,
+                "date_precision": statement_precision,
+                "date_confidence": date_confidence,
+                "date_evidence": date_evidence_value,
                 "deadline": deadline,
+                "deadline_date": deadline_date,
+                "geography": geography,
+                "quantitative_parameters": quantitative,
                 "attribution": attribution,
+                "speech_act": speech_act,
             }
             connection.execute(
                 """INSERT INTO forecast_mentions(id, person_id, run_id, source_id, raw_fragment,
-                   summary, quote, locator, forecast_date, date_precision, subject, topic, expected_outcome,
-                   condition, deadline, horizon, forecast_type, specificity, verifiability,
+                   summary, quote, locator, forecast_date, date_precision, statement_date, statement_date_precision,
+                   date_confidence, date_evidence, subject, topic, expected_outcome, geography,
+                   quantitative_parameters, condition, deadline, deadline_date, horizon, forecast_type, specificity, verifiability,
                    verifiability_reason, attribution, extraction_status, extraction_json,
-                   extraction_raw, prompt_version, model, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, ?, ?, ?)""",
+                   extraction_raw, prompt_version, model, group_id, atomic_id, atomic_index, dependencies_json, speech_act, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     uuid.uuid4().hex,
                     run["person_id"],
@@ -572,14 +1174,21 @@ def _persist_extraction_result(
                     summary,
                     quote,
                     locator,
-                    forecast_date,
-                    precision,
+                    statement_date,
+                    statement_precision,
+                    statement_date,
+                    statement_precision,
+                    date_confidence,
+                    json.dumps(date_evidence_value, ensure_ascii=False),
                     str(item.get("subject") or ""),
                     topic,
                     str(item.get("expected_outcome") or ""),
+                    geography,
+                    quantitative,
                     str(item.get("condition") or ""),
                     deadline,
-                    str(item.get("horizon") or ""),
+                    deadline_date,
+                    horizon,
                     forecast_type,
                     str(item.get("specificity") or "unknown"),
                     str(item.get("verifiability") or "unknown"),
@@ -589,6 +1198,11 @@ def _persist_extraction_result(
                     chunk["raw"],
                     prompt_version,
                     chunk["model"],
+                    group_id,
+                    atomic_id,
+                    atomic_index,
+                    json.dumps(dependencies, ensure_ascii=False),
+                    speech_act,
                     utc_now(),
                 ),
             )
@@ -654,9 +1268,11 @@ class StreamingExtractor:
         settings = config.section("pipeline")
         self.chunk_size = int(settings.get("chunkChars", 18_000))
         self.overlap = int(settings.get("chunkOverlap", 1_000))
-        self.person_name = connection.execute(
-            "SELECT full_name FROM people WHERE id=?", (run["person_id"],)
-        ).fetchone()[0]
+        person = connection.execute(
+            "SELECT full_name, death_date FROM people WHERE id=?", (run["person_id"],)
+        ).fetchone()
+        self.person_name = person["full_name"]
+        self.death_date = person["death_date"]
         self.workers = max(1, int(settings.get("extractWorkers", 1)))
         self.executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="extract-llm")
         self.futures: dict[Future[Any], dict[str, Any]] = {}
@@ -673,7 +1289,8 @@ class StreamingExtractor:
             """SELECT s.*, st.text_content, st.extractor, rs.status AS run_source_status
                FROM run_sources rs JOIN sources s ON s.id=rs.source_id
                JOIN source_texts st ON st.source_id=s.id
-               WHERE rs.run_id=? AND rs.status IN ('fetched','extract_failed')"""
+               WHERE rs.run_id=? AND rs.status IN ('fetched','extract_failed')
+               AND COALESCE(rs.discovery_purpose, 'unknown') != 'completeness_audit'"""
             + excluded
             + " ORDER BY s.published_at, s.id LIMIT 1",
             [self.run["id"], *attempted],
@@ -729,6 +1346,7 @@ class StreamingExtractor:
                 self.chunk_size,
                 self.overlap,
                 self.client,
+                death_date=self.death_date,
             )] = source
 
     def finish(self) -> tuple[int, int]:

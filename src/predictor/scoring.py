@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import json
+import math
+import re
 import sqlite3
 import statistics
 import threading
@@ -19,24 +21,88 @@ from pathlib import Path
 from typing import Any
 
 from .config import AppConfig
+from .coverage import source_coverage_for_run
 from .concurrency import HostRequestLimiter
 from .db import log_search, mark_stage, save_evidence, utc_now
 from .discovery import SearchAdapter, SearchResult
 from .fetch import FetchError, FetchResult, fetch_url
 from .llm import OpenAICompatibleClient
-from .normalize import canonicalize_url, exact_quote_in_text, parse_date, sha256_text, token_set
-from .pipeline import _prompt
+from .normalize import canonicalize_url, date_interval, exact_quote_in_text, is_definitely_before, is_not_after, normalize_deadline_date, parse_date, sha256_text, token_set
+from .pipeline import _date_evidence_matches, _prompt
 
 
-STATUSES = {"fulfilled", "partially_fulfilled", "not_fulfilled", "pending", "unclear", "not_verifiable"}
+STATUSES = {
+    "fulfilled", "partially_fulfilled", "not_fulfilled", "pending", "unclear",
+    "not_verifiable", "insufficient_evidence", "condition_not_met",
+}
+
+
+def wilson_score_interval(successes: int, trials: int, z: float = 1.959963984540054) -> tuple[float, float] | None:
+    """Return a two-sided Wilson score interval for a binomial proportion.
+
+    A zero-sized sample has no defined interval. Invalid counts are rejected so
+    report generation cannot silently emit a misleading confidence interval.
+    """
+    if trials < 0 or successes < 0 or successes > trials:
+        raise ValueError("Wilson interval requires 0 <= successes <= trials")
+    if trials == 0:
+        return None
+    p = successes / trials
+    z2 = z * z
+    denominator = 1 + z2 / trials
+    center = (p + z2 / (2 * trials)) / denominator
+    half_width = z * math.sqrt((p * (1 - p) + z2 / (4 * trials)) / trials) / denominator
+    return max(0.0, center - half_width), min(1.0, center + half_width)
 
 
 def effective_status(connection: sqlite3.Connection, evaluation: sqlite3.Row) -> str:
+    try:
+        if evaluation["status_conflict"]:
+            return "unclear"
+    except (KeyError, IndexError):
+        pass
     row = connection.execute(
         "SELECT new_status FROM override_history WHERE evaluation_id=? ORDER BY changed_at DESC, id DESC LIMIT 1",
         (evaluation["id"],),
     ).fetchone()
     return row["new_status"] if row else evaluation["status"]
+
+
+def latest_evaluation_groups(connection: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
+    """Return one visible row per canonical forecast and surface status conflicts."""
+    rows = connection.execute(
+        """SELECT e.*, f.canonical_id AS canonical_forecast_id FROM evaluations e
+           JOIN forecasts f ON f.id=e.forecast_id WHERE e.run_id=?
+           AND e.id=(SELECT e2.id FROM evaluations e2 WHERE e2.run_id=e.run_id
+             AND e2.forecast_id=e.forecast_id ORDER BY e2.created_at DESC, e2.id DESC LIMIT 1)
+           AND NOT EXISTS (SELECT 1 FROM score_tasks st WHERE st.run_id=e.run_id
+             AND st.forecast_id=f.canonical_id AND st.verification_status='technical_error')
+           ORDER BY e.created_at DESC, e.id DESC""",
+        (run_id,),
+    ).fetchall()
+    grouped: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        grouped.setdefault(str(row["canonical_forecast_id"]), []).append(row)
+    result: list[dict[str, Any]] = []
+    terminal = {"fulfilled", "partially_fulfilled", "not_fulfilled"}
+    for canonical_id, group in grouped.items():
+        representative = max(group, key=lambda row: (row["created_at"], row["id"]))
+        statuses = {effective_status(connection, row) for row in group}
+        conflicts = sorted(statuses & terminal)
+        conflict = len(conflicts) > 1
+        item = dict(representative)
+        item["canonical_forecast_id"] = canonical_id
+        item["status_conflict"] = conflict
+        item["conflicting_statuses"] = conflicts if conflict else []
+        item["status"] = "unclear" if conflict else effective_status(connection, representative)
+        if conflict:
+            item["rationale"] = (
+                f"Conflicting evaluations were retained across duplicate source mentions: {', '.join(conflicts)}. "
+                "The consolidated outcome is unclear pending evidence-based re-evaluation."
+            )
+            item["temporal_status"] = "unverified"
+        result.append(item)
+    return result
 
 
 def override_status(connection: sqlite3.Connection, evaluation_id: str, status: str, reason: str) -> None:
@@ -116,14 +182,42 @@ def _deadline_end(deadline: str | None) -> date | None:
     if not deadline:
         return None
     try:
-        if len(deadline) == 4:
-            return date(int(deadline), 12, 31)
-        if len(deadline) == 7:
-            year, month = map(int, deadline.split("-"))
-            return date(year, month, monthrange(year, month)[1])
-        return date.fromisoformat(deadline)
-    except ValueError:
+        parsed, _ = parse_date(deadline)
+        interval = date_interval(parsed) if parsed else None
+        return interval[1] if interval else None
+    except (TypeError, ValueError):
         return None
+
+
+def _deadline_status(forecast: sqlite3.Row | dict[str, Any], as_of: str) -> str:
+    deadline_value = forecast["deadline_date"] or forecast["deadline"]
+    normalized = normalize_deadline_date(None, None, str(deadline_value or ""))
+    end = _deadline_end(normalized)
+    if end is None:
+        return "deadline_unknown"
+    # The deadline remains open through the whole represented date/period.
+    return "deadline_not_reached" if date.fromisoformat(as_of) <= end else "deadline_passed"
+
+
+def _maturity_status(
+    status: str,
+    deadline_status: str,
+    condition_status: str,
+    intrinsically_not_verifiable: bool,
+) -> str:
+    if intrinsically_not_verifiable:
+        return "intrinsically_not_verifiable"
+    if condition_status == "not_met":
+        return "condition_not_met"
+    if condition_status == "unknown":
+        return "condition_unknown"
+    if status in {"fulfilled", "partially_fulfilled", "not_fulfilled"}:
+        return "outcome_settled"
+    if deadline_status == "deadline_not_reached":
+        return "deadline_not_reached"
+    if deadline_status == "deadline_unknown":
+        return "deadline_unknown"
+    return "outcome_unsettled"
 
 
 def _evidence_available_by(published_at: str | None, as_of: str) -> bool:
@@ -232,7 +326,7 @@ def _update_score_task(connection: sqlite3.Connection, run_id: str, forecast_id:
     if not values:
         return
     allowed = {
-        "search_status", "fetch_status", "llm_status", "selected_urls_json",
+        "search_status", "fetch_status", "llm_status", "verification_status", "selected_urls_json",
         "search_seconds", "fetch_seconds", "llm_seconds", "llm_queue_wait_seconds",
         "error", "ready_at",
     }
@@ -252,6 +346,22 @@ def _validate_evaluation(value: dict[str, Any]) -> None:
         raise ValueError("rationale must be a string")
     if not isinstance(value.get("evidence_uses", []), list):
         raise ValueError("evidence_uses must be an array")
+    if value.get("condition_status") not in {None, "not_applicable", "met", "not_met", "unknown"}:
+        raise ValueError("condition_status must be not_applicable, met, not_met, or unknown")
+    if value.get("condition_evidence_id") is not None and not isinstance(value.get("condition_evidence_id"), str):
+        raise ValueError("condition_evidence_id must be a string")
+    if value.get("condition_evidence") is not None and not isinstance(value.get("condition_evidence"), str):
+        raise ValueError("condition_evidence must be an exact quote")
+    if "intrinsically_not_verifiable" in value and not isinstance(value["intrinsically_not_verifiable"], bool):
+        raise ValueError("intrinsically_not_verifiable must be a boolean when supplied")
+    if value.get("outcome_date"):
+        outcome_date, _ = parse_date(value["outcome_date"])
+        if not outcome_date:
+            raise ValueError("outcome_date must be a reduced ISO date or empty")
+        if not isinstance(value.get("outcome_date_evidence_id"), str):
+            raise ValueError("outcome_date_evidence_id must identify the supporting evidence")
+        if not isinstance(value.get("outcome_date_evidence"), str):
+            raise ValueError("outcome_date_evidence must be an exact quote")
     confidence = value.get("confidence", 0)
     if not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
         raise ValueError("confidence must be between 0 and 1")
@@ -261,12 +371,86 @@ def _evaluation_query(person_name: str, forecast: sqlite3.Row, variant: int = 0)
     subject = str(forecast["subject"] or "").strip()
     outcome = str(forecast["expected_outcome"] or forecast["canonical_summary"] or "").strip()
     deadline = str(forecast["deadline"] or "").strip()
-    parts = [person_name, subject, outcome]
+    try:
+        condition = str(forecast["condition"] or "").strip()
+    except (KeyError, IndexError):
+        condition = ""
+    parts = [person_name, subject, outcome, condition]
     if variant == 1 and deadline:
-        parts = [subject, outcome, deadline]
+        parts = [subject, outcome, condition, deadline]
     elif variant == 2:
-        parts = [subject, outcome]
+        parts = [subject, outcome, condition]
     return " ".join(part for part in parts if part)[:400]
+
+
+def _evaluation_queries(person_name: str, forecast: sqlite3.Row) -> list[str]:
+    """Return distinct neutral, confirming, and disconfirming outcome searches."""
+    queries = [_evaluation_query(person_name, forecast, variant) for variant in range(3)]
+    subject = str(forecast["subject"] or "").strip()
+    outcome = str(forecast["expected_outcome"] or forecast["canonical_summary"] or "").strip()
+    deadline = str(forecast["deadline"] or "").strip()
+    try:
+        condition = str(forecast["condition"] or "").strip()
+    except (KeyError, IndexError):
+        condition = ""
+    cyrillic = bool(re.search(r"[А-Яа-яЁё]", subject + " " + outcome))
+    if cyrillic:
+        confirmation_terms = "сбылось произошло подтверждено результат"
+        contradiction_terms = "не сбылось не произошло опровергнуто отменено не подтвердилось"
+    else:
+        confirmation_terms = "happened occurred confirmed result"
+        contradiction_terms = "did not happen failed disproved cancelled did not occur"
+    base = " ".join(part for part in (subject, outcome, condition, deadline) if part)
+    if base:
+        def directed_query(terms: str) -> str:
+            prefix = base[: max(1, 400 - len(terms) - 1)].rstrip()
+            return f"{prefix} {terms}" if prefix else terms
+
+        queries.extend((directed_query(confirmation_terms), directed_query(contradiction_terms)))
+    return list(dict.fromkeys(query.strip()[:400] for query in queries if query.strip()))
+
+
+def _temporal_precedence_verified(
+    outcome_date: str | None,
+    statement_date: str | None,
+    statement_date_confidence: float | None,
+    source_publication_dates: list[str | None],
+    death_date: str | None = None,
+    statement_date_evidence: str | None = None,
+) -> bool:
+    """Require pre-outcome publication or authenticated primary archival evidence.
+
+    A retrospective article's claim about an earlier utterance is not enough to
+    establish temporal precedence. A later publication may qualify only when
+    imported provenance explicitly authenticates a primary artifact and its
+    date quote matches the verified statement date.
+    """
+    if not outcome_date or not parse_date(outcome_date)[0]:
+        return False
+    if statement_date and not is_not_after(statement_date, outcome_date):
+        return False
+    if any(is_definitely_before(value, outcome_date) for value in source_publication_dates if value):
+        return True
+    if not (
+        statement_date and float(statement_date_confidence or 0) >= 0.8
+        and (not death_date or is_not_after(statement_date, death_date))
+        and statement_date_evidence
+    ):
+        return False
+    try:
+        date_evidence = json.loads(statement_date_evidence)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    if not isinstance(date_evidence, dict):
+        return False
+    quote = str(date_evidence.get("quote") or "")
+    provenance = str(date_evidence.get("provenance") or "").strip()
+    statement_precision = parse_date(statement_date)[1]
+    return bool(
+        date_evidence.get("basis") == "authenticated_primary_artifact"
+        and provenance and quote
+        and _date_evidence_matches(statement_date, statement_precision, quote)
+    )
 
 
 def score_stage(
@@ -283,7 +467,18 @@ def score_stage(
     if evidence_file:
         import_evidence_file(connection, run, evidence_file)
     forecasts = connection.execute(
-        """SELECT f.* FROM forecasts f WHERE f.id=f.canonical_id AND EXISTS (
+        """SELECT f.*,
+           (SELECT fm.earliest_verified_statement_date FROM forecast_members fm
+            WHERE fm.forecast_id=f.id AND fm.date_confidence>=0.8
+            ORDER BY fm.earliest_verified_statement_date LIMIT 1) AS earliest_verified_statement_date,
+           (SELECT fm.date_confidence FROM forecast_members fm
+            WHERE fm.forecast_id=f.id AND fm.date_confidence>=0.8
+            ORDER BY fm.earliest_verified_statement_date LIMIT 1) AS verified_date_confidence,
+           (SELECT fm.date_evidence FROM forecast_members fm
+            WHERE fm.forecast_id=f.id AND fm.date_confidence>=0.8
+            ORDER BY fm.earliest_verified_statement_date LIMIT 1) AS verified_date_evidence,
+           p.death_date
+           FROM forecasts f JOIN people p ON p.id=f.person_id WHERE f.id=f.canonical_id AND EXISTS (
            SELECT 1 FROM forecast_members fm JOIN forecast_mentions m ON m.id=fm.mention_id
            WHERE fm.forecast_id=f.id AND m.run_id=?) ORDER BY f.id""",
         (run["id"],),
@@ -357,9 +552,21 @@ def score_stage(
             "SELECT COUNT(*) FROM score_searches WHERE run_id=? AND forecast_id=?",
             (run["id"], forecast["id"]),
         ).fetchone()[0]
-        retry_search = bool(adapter and failed_searches)
+        unsupported_prior_status = bool(
+            existing
+            and existing["status"] == "not_verifiable"
+            and not connection.execute(
+                """SELECT 1 FROM evaluation_evidence ee JOIN evidence ev ON ev.id=ee.evidence_id
+                   WHERE ee.evaluation_id=? AND ev.source_kind != 'search_snippet' LIMIT 1""",
+                (existing["id"],),
+            ).fetchone()
+        )
+        retry_search = bool(adapter and (failed_searches or unsupported_prior_status))
         if existing and not evidence_file and not pending_evidence and not retry_search:
-            _update_score_task(connection, run["id"], forecast["id"], llm_status="complete", error=None)
+            _update_score_task(
+                connection, run["id"], forecast["id"], llm_status="complete",
+                verification_status="complete", error=None,
+            )
             completed += 1
             continue
         all_evidence = connection.execute(
@@ -367,9 +574,47 @@ def score_stage(
                ORDER BY published_at DESC, retrieved_at DESC""",
             (run["id"], forecast["id"]),
         ).fetchall()
-        evidence_rows = [row for row in all_evidence if _evidence_available_by(row["published_at"], run["as_of"])]
+        evidence_rows = [
+            row for row in all_evidence
+            if row["source_kind"] != "search_snippet" and _evidence_available_by(row["published_at"], run["as_of"])
+        ]
+        atomic_context_rows = connection.execute(
+            """SELECT m.atomic_id, m.atomic_index, m.dependencies_json, m.quote AS atomic_quote,
+               m.condition AS mention_condition, m.statement_date, m.date_confidence,
+               g.parent_quote, g.parent_context, s.url AS source_url
+               FROM forecast_members fm JOIN forecast_mentions m ON m.id=fm.mention_id
+               LEFT JOIN forecast_groups g ON g.id=m.group_id
+               JOIN sources s ON s.id=m.source_id
+               WHERE fm.forecast_id=? AND m.run_id=? ORDER BY m.created_at, m.id LIMIT 50""",
+            (forecast["id"], run["id"]),
+        ).fetchall()
+        atomic_contexts: list[dict[str, Any]] = []
+        for row in atomic_context_rows:
+            try:
+                dependencies = json.loads(row["dependencies_json"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                dependencies = []
+            atomic_contexts.append({
+                "atomic_id": row["atomic_id"],
+                "component_index": row["atomic_index"],
+                "atomic_quote": row["atomic_quote"],
+                "parent_quote": row["parent_quote"],
+                "parent_context": row["parent_context"],
+                "condition": row["mention_condition"],
+                "dependencies": dependencies,
+                "statement_date": row["statement_date"] if float(row["date_confidence"] or 0) >= 0.8 else None,
+                "source_url": row["source_url"],
+            })
         context: dict[str, Any] = {
             "forecast": forecast,
+            "source_publication_dates": [
+                row["published_at"] for row in connection.execute(
+                    """SELECT DISTINCT s.published_at FROM forecast_members fm
+                       JOIN forecast_mentions m ON m.id=fm.mention_id JOIN sources s ON s.id=m.source_id
+                       WHERE fm.forecast_id=? AND m.run_id=? AND s.published_at IS NOT NULL""",
+                    (forecast["id"], run["id"]),
+                ).fetchall()
+            ],
             "queries": [],
             "query_results": {},
             "search_pending": set(),
@@ -380,6 +625,7 @@ def score_stage(
             "llm_seconds": float(task["llm_seconds"] or 0),
             "llm_queue_wait_seconds": float(task["llm_queue_wait_seconds"] or 0),
             "evidence_rows": evidence_rows,
+            "atomic_contexts": atomic_contexts,
             "fetch_pending": set(),
             "selected": {},
             "fetch_prepared": False,
@@ -387,6 +633,7 @@ def score_stage(
             "ready_monotonic": None,
             "terminal": False,
             "error_parts": [],
+            "verification_status": "pending",
         }
         forecast_id = str(forecast["id"])
         contexts[forecast_id] = context
@@ -404,7 +651,7 @@ def score_stage(
             context["ready"] = True
             context["ready_monotonic"] = time.monotonic()
         elif adapter:
-            queries = list(dict.fromkeys(_evaluation_query(person_name, forecast, i) for i in range(3)))
+            queries = _evaluation_queries(person_name, forecast)
             context["queries"] = queries
             for query in queries:
                 saved = connection.execute(
@@ -454,6 +701,7 @@ def score_stage(
     queued_fetch_keys: set[str] = set()
     fetch_urls: dict[str, str] = {}
     url_waiters: dict[str, list[tuple[str, SearchResult]]] = {}
+    failed_fetches_this_run: set[str] = set()
     active_llm: dict[Future[Any], dict[str, Any]] = {}
     llm_idle_since: float | None = None
     last_progress = 0.0
@@ -481,7 +729,10 @@ def score_stage(
                ORDER BY published_at DESC, retrieved_at DESC""",
             (run["id"], forecast_id),
         ).fetchall()
-        return [row for row in rows if _evidence_available_by(row["published_at"], run["as_of"])][:page_limit]
+        return [
+            row for row in rows
+            if row["source_kind"] != "search_snippet" and _evidence_available_by(row["published_at"], run["as_of"])
+        ][:page_limit]
 
     def _make_ready(forecast_id: str, context: dict[str, Any]) -> None:
         if context["ready"]:
@@ -516,6 +767,7 @@ def score_stage(
         elapsed: float,
         finalize: bool = True,
     ) -> None:
+        nonlocal fetch_errors
         forecast = context["forecast"]
         terms = token_set(" ".join(filter(None, [forecast["subject"], forecast["expected_outcome"], forecast["canonical_summary"]])))
         if fetched:
@@ -544,8 +796,11 @@ def score_stage(
                     query=result.query or None,
                     source_kind=source_kind,
                 )
-            except ValueError:
-                pass
+            except ValueError as exc:
+                error = f"Could not store outcome evidence: {exc}"
+                context["fetch_errors"].append(error)
+                context["error_parts"].append(f"{result.url}: {error}")
+                fetch_errors += 1
         connection.commit()
         context["fetch_pending"].discard(sha256_text(canonicalize_url(result.url)))
         _update_score_task(connection, run["id"], forecast_id, fetch_seconds=context["fetch_seconds"])
@@ -607,7 +862,7 @@ def score_stage(
                 if fetched:
                     cached_fetches.append((key, item, fetched, None))
                     continue
-            if cached and cached["status"] == "failed":
+            if cached and cached["status"] == "failed" and key in failed_fetches_this_run:
                 cached_fetches.append((key, item, None, cached["error"] or "Previously failed URL fetch"))
                 fetch_errors += 1
                 continue
@@ -628,11 +883,25 @@ def score_stage(
         evidence_rows: list[sqlite3.Row],
     ) -> None:
         nonlocal created
+        forecast = context["forecast"]
+        deadline_status = _deadline_status(forecast, run["as_of"])
+        condition_status = str(result_json.get("condition_status") or ("unknown" if forecast["condition"] else "not_applicable"))
+        if not forecast["condition"]:
+            condition_status = "not_applicable"
+        if condition_status not in {"not_applicable", "met", "not_met", "unknown"}:
+            condition_status = "unknown"
+        result_json["deadline_status"] = deadline_status
+        result_json["condition_status"] = condition_status
+        result_json["maturity_status"] = _maturity_status(
+            str(result_json.get("status") or "unclear"), deadline_status, condition_status,
+            bool(result_json.get("intrinsically_not_verifiable", False)),
+        )
         evaluation_id = uuid.uuid4().hex
         connection.execute(
             """INSERT INTO evaluations(id, person_id, run_id, forecast_id, as_of, status, rationale,
-               confidence, model_result_json, model_result_raw, model, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               verification_date, outcome_date, temporal_status, deadline_status, condition_status,
+               maturity_status, confidence, model_result_json, model_result_raw, model, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 evaluation_id,
                 run["person_id"],
@@ -641,6 +910,12 @@ def score_stage(
                 run["as_of"],
                 result_json["status"],
                 str(result_json["rationale"]),
+                run["as_of"],
+                result_json.get("outcome_date"),
+                result_json.get("temporal_status", "unverified"),
+                deadline_status,
+                condition_status,
+                result_json["maturity_status"],
                 float(result_json.get("confidence", 0)),
                 json.dumps(result_json, ensure_ascii=False),
                 raw,
@@ -661,6 +936,15 @@ def score_stage(
         connection.commit()
         created += 1
         context["terminal"] = True
+        verification_status = context.get("verification_status") or "complete"
+        if verification_status == "pending":
+            verification_status = "complete"
+        if context["search_errors"] or context["fetch_errors"]:
+            verification_status = "partial"
+        _update_score_task(
+            connection, run["id"], forecast_id,
+            verification_status=verification_status,
+        )
         _update_score_task(
             connection, run["id"], forecast_id, llm_status="complete",
             error="; ".join(context["error_parts"]) or None,
@@ -692,20 +976,80 @@ def score_stage(
             ):
                 valid_uses.append({"evidence_id": evidence_id, "quote": quote})
         result_json["evidence_uses"] = valid_uses
-        only_snippets = bool(evidence_rows) and all(row["source_kind"] == "search_snippet" for row in evidence_rows)
+        outcome_date, outcome_precision = parse_date(result_json.get("outcome_date"))
+        outcome_evidence_id = str(result_json.get("outcome_date_evidence_id") or "")
+        outcome_evidence_quote = str(result_json.get("outcome_date_evidence") or "")
+        outcome_evidence_row = evidence_map.get(outcome_evidence_id)
+        if not (
+            outcome_date and outcome_evidence_row and outcome_evidence_quote
+            and exact_quote_in_text(outcome_evidence_quote, outcome_evidence_row["quote"])
+            and _date_evidence_matches(outcome_date, outcome_precision, outcome_evidence_quote)
+        ):
+            outcome_date = None
+        result_json["outcome_date"] = outcome_date
+        forecast = context["forecast"]
+        if forecast["condition"]:
+            requested_condition_status = str(result_json.get("condition_status") or "unknown")
+            condition_evidence_id = str(result_json.get("condition_evidence_id") or "")
+            condition_quote = str(result_json.get("condition_evidence") or "")
+            condition_row = evidence_map.get(condition_evidence_id)
+            if (
+                requested_condition_status in {"met", "not_met"}
+                and condition_row
+                and condition_row["source_kind"] != "search_snippet"
+                and condition_quote
+                and exact_quote_in_text(condition_quote, condition_row["quote"])
+            ):
+                condition_status = requested_condition_status
+            else:
+                condition_status = "unknown"
+        else:
+            condition_status = "not_applicable"
+        result_json["condition_status"] = condition_status
+        outcome_status = result_json["status"] in {"fulfilled", "partially_fulfilled", "not_fulfilled"}
+        temporal_verified = outcome_status and _temporal_precedence_verified(
+            outcome_date,
+            forecast["earliest_verified_statement_date"],
+            forecast["verified_date_confidence"],
+            context["source_publication_dates"],
+            forecast["death_date"],
+            forecast["verified_date_evidence"],
+        )
+        result_json["temporal_status"] = "verified" if temporal_verified else "unverified"
+        if outcome_status and not temporal_verified:
+            result_json["rationale"] = str(result_json["rationale"]) + (
+                " Temporal eligibility is unverified: the evidence does not establish that this forecast was made or published before the outcome. "
+                "The factual assessment is retained, but it is excluded from success coefficients."
+            )
         if result_json["status"] == "not_fulfilled" and not valid_uses:
             result_json["status"] = "unclear"
-            reason = " Search snippets alone are not accepted as verification." if only_snippets else " No exact supporting evidence quote passed local validation."
-            result_json["rationale"] = str(result_json["rationale"]) + reason + " Status reduced to unclear."
-        deadline = _deadline_end(context["forecast"]["deadline"])
-        deadline_pending = bool(deadline and date.fromisoformat(run["as_of"]) < deadline)
-        if deadline_pending and result_json["status"] != "fulfilled":
+            result_json["rationale"] = str(result_json["rationale"]) + " No exact supporting evidence quote passed local validation. Status reduced to unclear."
+        if result_json["status"] == "not_verifiable" and not result_json.get("intrinsically_not_verifiable", False):
+            result_json["status"] = "insufficient_evidence" if evidence_rows else "unclear"
+            result_json["rationale"] = (
+                str(result_json["rationale"])
+                + " Lack of retrieved evidence does not establish that the claim is intrinsically unverifiable; status reduced to insufficient_evidence."
+            )
+        if condition_status == "not_met":
+            result_json["status"] = "condition_not_met"
+            result_json["rationale"] = str(result_json["rationale"]) + " The required condition is explicitly shown as not having occurred; this forecast is not scored as an unconditional outcome."
+        elif condition_status == "unknown" and forecast["condition"] and result_json["status"] in {
+            "fulfilled", "partially_fulfilled", "not_fulfilled", "pending"
+        }:
+            result_json["status"] = "insufficient_evidence"
+            result_json["rationale"] = str(result_json["rationale"]) + " Evidence did not establish whether the required condition occurred, so the conditional forecast cannot be scored."
+        deadline_status = _deadline_status(forecast, run["as_of"])
+        if deadline_status == "deadline_not_reached" and result_json["status"] not in {
+            "fulfilled", "condition_not_met", "not_verifiable"
+        }:
             result_json["status"] = "pending"
-            result_json["rationale"] = str(result_json["rationale"]) + f" The stated deadline ({context['forecast']['deadline']}) has not passed, and the evidence does not confirm that the forecast is already fulfilled; status is pending as of {run['as_of']}."
+            result_json["rationale"] = str(result_json["rationale"]) + f" The normalized deadline ({forecast['deadline_date'] or 'unknown'}) has not passed as of {run['as_of']}; maturity is assigned by the deterministic date rule."
+        elif deadline_status != "deadline_not_reached" and result_json["status"] == "pending":
+            result_json["status"] = "insufficient_evidence" if evidence_rows else "unclear"
+            result_json["rationale"] = str(result_json["rationale"]) + " The stored evidence does not support a pending status because the deadline passed or is unknown."
         elif result_json["status"] in {"fulfilled", "partially_fulfilled", "not_fulfilled"} and not valid_uses:
             result_json["status"] = "unclear"
-            reason = " Search snippets alone are not accepted as verification." if only_snippets else " No exact supporting evidence quote passed local validation."
-            result_json["rationale"] = str(result_json["rationale"]) + reason + " Status reduced to unclear."
+            result_json["rationale"] = str(result_json["rationale"]) + " No exact supporting evidence quote passed local validation. Status reduced to unclear."
         connection.execute(
             """INSERT INTO prompt_runs(run_id, operation, subject_id, prompt_version, model,
                request_json, response_raw, status, created_at) VALUES (?, 'evaluate', ?, ?, ?, ?, ?, 'complete', ?)""",
@@ -839,6 +1183,7 @@ def score_stage(
                         (run["id"], key, url, metadata_json, result_blob, elapsed, utc_now()),
                     )
                 else:
+                    failed_fetches_this_run.add(key)
                     connection.execute(
                         """INSERT INTO score_url_cache(run_id, url_key, url, status, result_metadata_json,
                            result_blob, error, elapsed_seconds, fetched_at) VALUES (?, ?, ?, 'failed', NULL, NULL, ?, ?, ?)
@@ -876,6 +1221,7 @@ def score_stage(
                     context["terminal"] = True
                     _update_score_task(
                         connection, run["id"], forecast_id, llm_status="failed",
+                        verification_status="technical_error",
                         error="; ".join(context["error_parts"]), llm_seconds=context["llm_seconds"],
                         llm_queue_wait_seconds=context["llm_queue_wait_seconds"],
                     )
@@ -916,13 +1262,35 @@ def score_stage(
                     continue
                 evidence_rows = _load_evidence(forecast_id)
                 forecast = context["forecast"]
-                deadline = _deadline_end(forecast["deadline"])
-                deadline_pending = bool(deadline and date.fromisoformat(run["as_of"]) < deadline)
-                if deadline_pending and not evidence_rows:
+                deadline_status = _deadline_status(forecast, run["as_of"])
+                if not evidence_rows and (context["search_errors"] or context["fetch_errors"]):
+                    context["terminal"] = True
+                    context["verification_status"] = "technical_error"
+                    _update_score_task(
+                        connection, run["id"], forecast_id,
+                        llm_status="skipped", verification_status="technical_error",
+                        error="; ".join(context["error_parts"]) or "Outcome evidence could not be retrieved because a technical error occurred.",
+                    )
+                    connection.commit()
+                    continue
+                if not evidence_rows:
+                    if deadline_status == "deadline_not_reached":
+                        status = "pending"
+                        rationale = f"Search completed but retrieved no usable outcome evidence. The normalized deadline ({forecast['deadline_date'] or 'unknown'}) has not passed as of {run['as_of']}."
+                        context["verification_status"] = "complete"
+                    else:
+                        status = "insufficient_evidence"
+                        rationale = (
+                            "The outcome searches completed without retrieving usable source evidence. "
+                            "This is an evidence gap, not a finding that the forecast is intrinsically unverifiable."
+                        )
+                        context["verification_status"] = "insufficient_evidence"
                     result_json = {
-                        "status": "pending",
-                        "rationale": f"The stated deadline ({forecast['deadline']}) has not passed as of {run['as_of']}.",
+                        "status": status,
+                        "rationale": rationale,
                         "confidence": 1.0,
+                        "intrinsically_not_verifiable": False,
+                        "condition_status": "unknown" if forecast["condition"] else "not_applicable",
                         "evidence_uses": [],
                     }
                     raw = json.dumps(result_json, ensure_ascii=False)
@@ -937,6 +1305,21 @@ def score_stage(
                         "expected_outcome": forecast["expected_outcome"],
                         "condition": forecast["condition"],
                         "deadline": forecast["deadline"],
+                        "deadline_date": forecast["deadline_date"],
+                        "horizon": forecast["horizon"],
+                        "deadline_status": _deadline_status(forecast, run["as_of"]),
+                        "statement_date": forecast["earliest_verified_statement_date"],
+                        "statement_date_confidence": forecast["verified_date_confidence"] or 0,
+                        "statement_date_evidence": forecast["verified_date_evidence"],
+                        "author_death_date": forecast["death_date"],
+                        "source_publication_dates": context["source_publication_dates"],
+                        "source_contexts": context["atomic_contexts"],
+                    },
+                    "research_status": {
+                        "search_complete": not bool(context["search_errors"]),
+                        "search_errors": context["search_errors"],
+                        "retrieval_complete": not bool(context["fetch_errors"]),
+                        "retrieval_errors": context["fetch_errors"],
                     },
                     "evidence": [
                         {
@@ -1017,6 +1400,10 @@ def score_stage(
 
 def metrics_for_run(connection: sqlite3.Connection, run_id: str) -> dict[str, Any]:
     mentions = connection.execute("SELECT COUNT(*) FROM forecast_mentions WHERE run_id=?", (run_id,)).fetchone()[0]
+    atomic_forecasts = connection.execute(
+        "SELECT COUNT(*) FROM forecast_mentions WHERE run_id=? AND extraction_status='accepted'",
+        (run_id,),
+    ).fetchone()[0]
     unique_forecasts = connection.execute(
         """SELECT COUNT(DISTINCT f.canonical_id) FROM forecasts f JOIN forecast_members fm ON fm.forecast_id=f.id
            JOIN forecast_mentions m ON m.id=fm.mention_id WHERE m.run_id=?""",
@@ -1032,14 +1419,18 @@ def metrics_for_run(connection: sqlite3.Connection, run_id: str) -> dict[str, An
     date_counts = {"exact": 0, "approximate": 0, "unknown": 0}
     dated_roots: dict[str, tuple[str | None, str]] = {}
     first_dates = connection.execute(
-        """SELECT f.canonical_id, fm.first_mention_date, fm.date_precision FROM forecast_members fm
+        """SELECT f.canonical_id, fm.earliest_verified_statement_date, fm.date_precision, fm.date_confidence FROM forecast_members fm
            JOIN forecast_mentions m ON m.id=fm.mention_id JOIN forecasts f ON f.id=fm.forecast_id
-           WHERE m.run_id=? ORDER BY CASE WHEN fm.first_mention_date IS NULL THEN 1 ELSE 0 END,
-           fm.first_mention_date, fm.added_at""",
+           WHERE m.run_id=? ORDER BY CASE WHEN fm.earliest_verified_statement_date IS NULL THEN 1 ELSE 0 END,
+           fm.earliest_verified_statement_date, fm.added_at""",
         (run_id,),
     ).fetchall()
     for row in first_dates:
-        dated_roots.setdefault(row["canonical_id"], (row["first_mention_date"], row["date_precision"] or "unknown"))
+        confidence = float(row["date_confidence"] or 0)
+        if confidence >= 0.8:
+            dated_roots.setdefault(row["canonical_id"], (row["earliest_verified_statement_date"], row["date_precision"] or "unknown"))
+        else:
+            dated_roots.setdefault(row["canonical_id"], (None, "unknown"))
     year_roots: dict[str, set[str]] = {}
     for forecast_id, (forecast_date, precision) in dated_roots.items():
         if precision == "day":
@@ -1052,25 +1443,116 @@ def metrics_for_run(connection: sqlite3.Connection, run_id: str) -> dict[str, An
         if year.isdigit():
             year_roots.setdefault(year, set()).add(forecast_id)
     run = connection.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-    eval_rows = connection.execute(
-        """SELECT e.*, f.canonical_id AS canonical_forecast_id FROM evaluations e
-           JOIN forecasts f ON f.id=e.forecast_id WHERE e.run_id=? AND e.id=(
-           SELECT e2.id FROM evaluations e2 JOIN forecasts f2 ON f2.id=e2.forecast_id
-           WHERE e2.run_id=e.run_id AND f2.canonical_id=f.canonical_id
-           ORDER BY e2.created_at DESC, e2.id DESC LIMIT 1)""",
-        (run_id,),
-    ).fetchall()
+    eval_rows = latest_evaluation_groups(connection, run_id)
     counts = {status: 0 for status in STATUSES}
     status_by_forecast: dict[str, str] = {}
     for evaluation in eval_rows:
         status = effective_status(connection, evaluation)
         counts[status] += 1
         status_by_forecast[evaluation["canonical_forecast_id"]] = status
-    mature = counts["fulfilled"] + counts["partially_fulfilled"] + counts["not_fulfilled"]
-    strict_denominator = counts["fulfilled"] + counts["not_fulfilled"]
-    weighted_score = (counts["fulfilled"] + 0.5 * counts["partially_fulfilled"]) / mature if mature else None
-    strict = counts["fulfilled"] / strict_denominator if strict_denominator else None
-    partial_rate = counts["partially_fulfilled"] / mature if mature else None
+    qualified_counts = {status: 0 for status in STATUSES}
+    temporal_unverified = 0
+    for evaluation in eval_rows:
+        status = effective_status(connection, evaluation)
+        if evaluation["temporal_status"] == "verified":
+            qualified_counts[status] += 1
+        elif status in {"fulfilled", "partially_fulfilled", "not_fulfilled"}:
+            temporal_unverified += 1
+    coefficient_mature = qualified_counts["fulfilled"] + qualified_counts["partially_fulfilled"] + qualified_counts["not_fulfilled"]
+    # Keep the existing public metric name for the coefficient denominator.
+    mature = coefficient_mature
+    strict_denominator = qualified_counts["fulfilled"] + qualified_counts["not_fulfilled"]
+    weighted_numerator = qualified_counts["fulfilled"] + 0.5 * qualified_counts["partially_fulfilled"]
+    weighted_score = weighted_numerator / coefficient_mature if coefficient_mature else None
+    strict = qualified_counts["fulfilled"] / strict_denominator if strict_denominator else None
+    partial_rate = qualified_counts["partially_fulfilled"] / coefficient_mature if coefficient_mature else None
+
+    # Maturity and coefficient eligibility are different cohorts. A passed
+    # deadline makes a forecast due for evaluation, even when evidence or a
+    # technical failure prevented an outcome. Conditional claims remain outside
+    # this cohort until the condition is known to hold.
+    roots = connection.execute(
+        """SELECT DISTINCT root.* FROM forecasts member
+           JOIN forecasts root ON root.id=member.canonical_id
+           JOIN forecast_members fm ON fm.forecast_id=member.id
+           JOIN forecast_mentions m ON m.id=fm.mention_id
+           WHERE m.run_id=? AND root.id=root.canonical_id""",
+        (run_id,),
+    ).fetchall()
+    evaluations_by_root = {str(item["canonical_forecast_id"]): item for item in eval_rows}
+    task_rows = connection.execute(
+        """SELECT DISTINCT f.canonical_id FROM score_tasks st JOIN forecasts f ON f.id=st.forecast_id
+           WHERE st.run_id=? AND st.forecast_id=f.canonical_id
+             AND st.verification_status='technical_error'""",
+        (run_id,),
+    ).fetchall()
+    # This is the current task state, not the count of every historical error
+    # ever recorded before a later successful retry.
+    technical_roots = {str(row["canonical_id"]) for row in task_rows}
+    mature_forecast_ids: set[str] = set()
+    expired_unresolved_ids: set[str] = set()
+    verified_outcome_ids = {
+        str(item["canonical_forecast_id"])
+        for item in eval_rows
+        if item["temporal_status"] == "verified"
+        and effective_status(connection, item) in {"fulfilled", "partially_fulfilled", "not_fulfilled"}
+    }
+    for root in roots:
+        root_id = str(root["id"])
+        evaluation = evaluations_by_root.get(root_id)
+        deadline_status = str(evaluation["deadline_status"] if evaluation else _deadline_status(root, run["as_of"]))
+        condition = str(root["condition"] or "").strip()
+        condition_status = str(evaluation["condition_status"] if evaluation else ("unknown" if condition else "not_applicable"))
+        has_unresolved_condition = bool(condition) and condition_status in {"unknown", "condition_unknown", "not_met"}
+        if not has_unresolved_condition and (
+            deadline_status == "deadline_passed"
+            or (evaluation and str(evaluation["maturity_status"]) == "outcome_settled")
+        ):
+            mature_forecast_ids.add(root_id)
+        # A condition explicitly shown not to have occurred is a separate
+        # outcome category; an unknown condition is still unresolved evidence.
+        if (
+            deadline_status == "deadline_passed"
+            and root_id not in verified_outcome_ids
+            and condition_status != "not_met"
+            and not (
+                evaluation
+                and effective_status(connection, evaluation) in {"fulfilled", "partially_fulfilled", "not_fulfilled"}
+            )
+        ):
+            expired_unresolved_ids.add(root_id)
+    strict_coverage_numerator = strict_denominator
+    strict_coverage_denominator = int(unique_forecasts)
+    weighted_coverage_numerator = coefficient_mature
+    weighted_coverage_denominator = int(unique_forecasts)
+    strict_coverage = strict_coverage_numerator / strict_coverage_denominator if strict_coverage_denominator else None
+    weighted_coverage = weighted_coverage_numerator / weighted_coverage_denominator if weighted_coverage_denominator else None
+    mature_coverage_numerator = len(verified_outcome_ids & mature_forecast_ids)
+    mature_coverage_denominator = len(mature_forecast_ids)
+    mature_coverage = mature_coverage_numerator / mature_coverage_denominator if mature_coverage_denominator else None
+    strict_wilson_95ci = wilson_score_interval(qualified_counts["fulfilled"], strict_denominator)
+    source_coverage = source_coverage_for_run(connection, run_id)
+    metric_warnings: list[dict[str, str]] = []
+    if strict_denominator < 30:
+        metric_warnings.append({
+            "code": "insufficient_strict_sample",
+            "message": f"\u0421\u0442\u0440\u043e\u0433\u0430\u044f \u043e\u0446\u0435\u043d\u043a\u0430 \u043e\u0441\u043d\u043e\u0432\u0430\u043d\u0430 \u0432\u0441\u0435\u0433\u043e \u043d\u0430 {strict_denominator} \u0431\u0438\u043d\u0430\u0440\u043d\u044b\u0445 \u0438\u0441\u0445\u043e\u0434\u0430\u0445; n<30 \u0441\u0447\u0438\u0442\u0430\u0435\u0442\u0441\u044f \u043c\u0430\u043b\u043e\u0439 \u0432\u044b\u0431\u043e\u0440\u043a\u043e\u0439 \u0434\u043b\u044f \u0441\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u0447\u0435\u0441\u043a\u0438\u0445 \u0432\u044b\u0432\u043e\u0434\u043e\u0432.",
+        })
+    if coefficient_mature < 30:
+        metric_warnings.append({
+            "code": "insufficient_weighted_sample",
+            "message": f"\u0412\u0437\u0432\u0435\u0448\u0435\u043d\u043d\u0430\u044f \u043e\u0446\u0435\u043d\u043a\u0430 \u043e\u0441\u043d\u043e\u0432\u0430\u043d\u0430 \u043d\u0430 {coefficient_mature} \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d\u043d\u044b\u0445 \u0438\u0441\u0445\u043e\u0434\u0430\u0445; n<30 \u0441\u0447\u0438\u0442\u0430\u0435\u0442\u0441\u044f \u043c\u0430\u043b\u043e\u0439 \u0432\u044b\u0431\u043e\u0440\u043a\u043e\u0439 \u0434\u043b\u044f \u0441\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u0447\u0435\u0441\u043a\u0438\u0445 \u0432\u044b\u0432\u043e\u0434\u043e\u0432.",
+        })
+    if source_coverage["warnings"]:
+        metric_warnings.append({
+            "code": "selection_bias_risk",
+            "message": "\u0414\u0438\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0430 \u043f\u043e\u043a\u0440\u044b\u0442\u0438\u044f \u0432\u044b\u044f\u0432\u0438\u043b\u0430 \u043f\u0440\u043e\u0431\u0435\u043b\u044b \u0438\u043b\u0438 \u043d\u0435\u043e\u043f\u0440\u0435\u0434\u0435\u043b\u0451\u043d\u043d\u043e\u0441\u0442\u044c \u043f\u0440\u043e\u0438\u0441\u0445\u043e\u0436\u0434\u0435\u043d\u0438\u044f \u0438\u0441\u0442\u043e\u0447\u043d\u0438\u043a\u043e\u0432; \u0432\u043e\u0437\u043c\u043e\u0436\u0435\u043d \u044d\u0444\u0444\u0435\u043a\u0442 \u043e\u0442\u0431\u043e\u0440\u0430.",
+        })
+    if temporal_unverified:
+        metric_warnings.append({
+            "code": "temporal_precedence_gaps",
+            "message": f"{temporal_unverified} \u0438\u0441\u0445\u043e\u0434\u043e\u0432 \u0441 \u0442\u0430\u0442\u0443\u0441\u043e\u043c fulfilled/partially_fulfilled/not_fulfilled \u043d\u0435 \u0438\u043c\u0435\u044e\u0442 \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043d\u0438\u044f, \u0447\u0442\u043e \u0432\u044b\u0441\u043a\u0430\u0437\u044b\u0432\u0430\u043d\u0438\u0435 \u043f\u0440\u0435\u0434\u0448\u0435\u0441\u0442\u0432\u043e\u0432\u0430\u043b\u043e \u0441\u043e\u0431\u044b\u0442\u0438\u044e; \u043e\u043d\u0438 \u0438\u0441\u043a\u043b\u044e\u0447\u0435\u043d\u044b \u0438\u0437 \u043a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442\u043e\u0432.",
+        })
     by_type_map: dict[str, set[str]] = {}
     by_topic_map: dict[str, set[str]] = {}
     type_rows = connection.execute(
@@ -1104,11 +1586,13 @@ def metrics_for_run(connection: sqlite3.Connection, run_id: str) -> dict[str, An
     horizon_days: list[int] = []
     horizon_groups: dict[str, set[str]] = {}
     horizon_rows = connection.execute(
-        """SELECT DISTINCT f.canonical_id, f.deadline, m.forecast_date, m.date_precision
+        """SELECT DISTINCT f.canonical_id, f.deadline_date AS deadline, m.statement_date, m.statement_date_precision,
+           m.date_confidence
            FROM forecast_members fm JOIN forecast_mentions m ON m.id=fm.mention_id
            JOIN forecasts f ON f.id=fm.forecast_id WHERE m.run_id=?
-           AND m.forecast_date IS NOT NULL AND m.date_precision='day' AND length(f.deadline)=10
-           ORDER BY m.forecast_date""",
+           AND m.statement_date IS NOT NULL AND m.statement_date_precision='day'
+           AND m.date_confidence>=0.8 AND length(f.deadline_date)=10
+           ORDER BY m.statement_date""",
         (run_id,),
     ).fetchall()
     horizon_roots: set[str] = set()
@@ -1117,7 +1601,7 @@ def metrics_for_run(connection: sqlite3.Connection, run_id: str) -> dict[str, An
             continue
         horizon_roots.add(row["canonical_id"])
         try:
-            days = (date.fromisoformat(row["deadline"]) - date.fromisoformat(row["forecast_date"])).days
+            days = (date.fromisoformat(row["deadline"]) - date.fromisoformat(row["statement_date"])).days
             if days >= 0:
                 horizon_days.append(days)
                 bucket = "≤1 года" if days <= 365 else "1–3 года" if days <= 1095 else "3–5 лет" if days <= 1826 else ">5 лет"
@@ -1139,6 +1623,8 @@ def metrics_for_run(connection: sqlite3.Connection, run_id: str) -> dict[str, An
         "source_total": int(sources["total"] or 0),
         "source_fetched": int(sources["fetched"] or 0),
         "mentions": int(mentions),
+        "total_extracted_forecast_mentions": int(mentions),
+        "atomic_forecasts": int(atomic_forecasts),
         "unique_forecasts": int(unique_forecasts),
         "date_exact": int(date_counts["exact"] or 0),
         "date_approximate": int(date_counts["approximate"] or 0),
@@ -1146,12 +1632,34 @@ def metrics_for_run(connection: sqlite3.Connection, run_id: str) -> dict[str, An
         "evaluated": len(eval_rows),
         "status_counts": counts,
         "mature_n": mature,
-        "strict_success_numerator": counts["fulfilled"],
+        "verified_outcome_count": int(len(verified_outcome_ids)),
+        "mature_forecast_count": int(len(mature_forecast_ids)),
+        "expired_unresolved_outcome_count": int(len(expired_unresolved_ids)),
+        "technical_verification_error_count": int(len(technical_roots)),
+        "statement_date_unverified_count": int(date_counts["unknown"]),
+        "temporal_unverified": temporal_unverified,
+        "qualified_status_counts": qualified_counts,
+        "strict_success_numerator": qualified_counts["fulfilled"],
         "strict_success_denominator": strict_denominator,
+        "strict_sample_size": strict_denominator,
         "strict_success_rate": strict,
+        "strict_wilson_95ci": strict_wilson_95ci,
+        "strict_coverage_numerator": strict_coverage_numerator,
+        "strict_coverage_denominator": strict_coverage_denominator,
+        "strict_coverage": strict_coverage,
         "partial_success_rate": partial_rate,
         "weighted_score": weighted_score,
-        "weighted_rule": "(fulfilled + 0.5 × partially_fulfilled) / mature; 0.5 is a chosen convention",
+        "weighted_numerator": weighted_numerator,
+        "weighted_denominator": coefficient_mature,
+        "weighted_sample_size": coefficient_mature,
+        "weighted_coverage_numerator": weighted_coverage_numerator,
+        "weighted_coverage_denominator": weighted_coverage_denominator,
+        "weighted_coverage": weighted_coverage,
+        "mature_coverage_numerator": mature_coverage_numerator,
+        "mature_coverage_denominator": mature_coverage_denominator,
+        "mature_coverage": mature_coverage,
+        "metric_warnings": metric_warnings,
+        "weighted_rule": "(fulfilled + 0.5 × partially_fulfilled) / (fulfilled + partially_fulfilled + not_fulfilled), only temporally verified outcomes; 0.5 is a chosen convention",
         "by_year": by_year,
         "by_type": by_type,
         "by_topic": by_topic,
@@ -1159,5 +1667,6 @@ def metrics_for_run(connection: sqlite3.Connection, run_id: str) -> dict[str, An
         "median_horizon_days": statistics.median(horizon_days) if horizon_days else None,
         "horizon_n": len(horizon_days),
         "source_types": source_types,
+        "source_coverage": source_coverage,
         "run_status": run["status"],
     }
