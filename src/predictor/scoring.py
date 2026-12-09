@@ -199,6 +199,48 @@ def _deadline_status(forecast: sqlite3.Row | dict[str, Any], as_of: str) -> str:
     return "deadline_not_reached" if date.fromisoformat(as_of) <= end else "deadline_passed"
 
 
+def _valid_early_preclusion(
+    result: dict[str, Any],
+    evidence_by_id: dict[str, sqlite3.Row],
+    forecast: sqlite3.Row | dict[str, Any],
+    as_of: str,
+) -> bool:
+    """Accept a pre-deadline failure only with dated, directly quoted evidence."""
+    if result.get("status") != "not_fulfilled" or result.get("outcome_precluded") is not True:
+        return False
+    if result.get("condition_status") not in {"not_applicable", "met"}:
+        return False
+    evidence_id = str(result.get("outcome_date_evidence_id") or "")
+    quote = str(result.get("outcome_date_evidence") or "").strip()
+    outcome_date, precision = parse_date(result.get("outcome_date"))
+    evidence = evidence_by_id.get(evidence_id)
+    if (
+        not outcome_date or not quote or not evidence
+        or evidence["source_kind"] == "search_snippet"
+        or not exact_quote_in_text(quote, str(evidence["quote"] or ""))
+        or not _date_evidence_matches(outcome_date, precision, quote)
+    ):
+        return False
+    evidence_uses = result.get("evidence_uses")
+    if not isinstance(evidence_uses, list) or not any(
+        isinstance(usage, dict)
+        and str(usage.get("evidence_id") or "") == evidence_id
+        and exact_quote_in_text(quote, str(usage.get("quote") or ""))
+        for usage in evidence_uses
+    ):
+        return False
+
+    outcome_interval = date_interval(outcome_date)
+    deadline_value = forecast["deadline_date"] or forecast["deadline"]
+    normalized_deadline = normalize_deadline_date(None, None, str(deadline_value or ""))
+    deadline_interval = date_interval(normalized_deadline)
+    if not outcome_interval or not deadline_interval:
+        return False
+    # Reduced-precision dates must establish that the precluding event happened
+    # wholly before the forecast deadline and no later than the report cutoff.
+    return outcome_interval[1] <= date.fromisoformat(as_of) and outcome_interval[1] < deadline_interval[0]
+
+
 def _maturity_status(
     status: str,
     deadline_status: str,
@@ -354,6 +396,8 @@ def _validate_evaluation(value: dict[str, Any]) -> None:
         raise ValueError("condition_evidence must be an exact quote")
     if "intrinsically_not_verifiable" in value and not isinstance(value["intrinsically_not_verifiable"], bool):
         raise ValueError("intrinsically_not_verifiable must be a boolean when supplied")
+    if "outcome_precluded" in value and not isinstance(value["outcome_precluded"], bool):
+        raise ValueError("outcome_precluded must be a boolean when supplied")
     if value.get("outcome_date"):
         outcome_date, _ = parse_date(value["outcome_date"])
         if not outcome_date:
@@ -504,7 +548,24 @@ def refresh_date_dependent_evaluations(connection: sqlite3.Connection, run_id: s
         forecast = {"deadline": row["deadline"], "deadline_date": row["deadline_date"]}
         deadline_status = _deadline_status(forecast, row["as_of"])
         status = str(row["status"])
-        if deadline_status == "deadline_not_reached" and status not in {"fulfilled", "condition_not_met", "not_verifiable"}:
+        evidence_rows = connection.execute(
+            """SELECT ev.* FROM evaluation_evidence ee JOIN evidence ev ON ev.id=ee.evidence_id
+               WHERE ee.evaluation_id=?""",
+            (row["id"],),
+        ).fetchall()
+        preclusion_verified = _valid_early_preclusion(
+            result_json,
+            {str(evidence["id"]): evidence for evidence in evidence_rows},
+            forecast,
+            row["as_of"],
+        )
+        result_json["outcome_precluded"] = preclusion_verified
+        preclusion_allowed = status == "not_fulfilled" and preclusion_verified
+        if (
+            deadline_status == "deadline_not_reached"
+            and status not in {"fulfilled", "condition_not_met", "not_verifiable"}
+            and not preclusion_allowed
+        ):
             status = "pending"
         elif deadline_status != "deadline_not_reached" and status == "pending":
             evidence_count = connection.execute(
@@ -1095,6 +1156,10 @@ def score_stage(
         else:
             condition_status = "not_applicable"
         result_json["condition_status"] = condition_status
+        preclusion_verified = _valid_early_preclusion(
+            result_json, evidence_map, forecast, run["as_of"],
+        )
+        result_json["outcome_precluded"] = preclusion_verified
         outcome_status = result_json["status"] in {"fulfilled", "partially_fulfilled", "not_fulfilled"}
         temporal_verified = outcome_status and _temporal_precedence_verified(
             outcome_date,
@@ -1128,9 +1193,12 @@ def score_stage(
             result_json["status"] = "insufficient_evidence"
             result_json["rationale"] = str(result_json["rationale"]) + " Evidence did not establish whether the required condition occurred, so the conditional forecast cannot be scored."
         deadline_status = _deadline_status(forecast, run["as_of"])
-        if deadline_status == "deadline_not_reached" and result_json["status"] not in {
-            "fulfilled", "condition_not_met", "not_verifiable"
-        }:
+        preclusion_allowed = result_json["status"] == "not_fulfilled" and preclusion_verified
+        if (
+            deadline_status == "deadline_not_reached"
+            and result_json["status"] not in {"fulfilled", "condition_not_met", "not_verifiable"}
+            and not preclusion_allowed
+        ):
             result_json["status"] = "pending"
             result_json["rationale"] = str(result_json["rationale"]) + f" The normalized deadline ({forecast['deadline_date'] or 'unknown'}) has not passed as of {run['as_of']}; maturity is assigned by the deterministic date rule."
         elif deadline_status != "deadline_not_reached" and result_json["status"] == "pending":

@@ -87,6 +87,32 @@ class ConditionalNotMetClient(FakeClient):
         return LLMResponse(value=value, raw=json.dumps(value), model=self.model)
 
 
+class EarlyPreclusionClient(FakeClient):
+    def __init__(self, *, exact_preclusion_quote: bool = True):
+        super().__init__()
+        self.exact_preclusion_quote = exact_preclusion_quote
+
+    def ask_json(self, prompt: str, request: str, validator=None, **kwargs):
+        self.calls.append(request)
+        evidence = json.loads(request)["evidence"][0]
+        quote = evidence["quote"] if self.exact_preclusion_quote else "Vladimir Zhirinovsky died in 2022."
+        value = {
+            "status": "not_fulfilled",
+            "rationale": "The named candidate died before the scheduled election.",
+            "confidence": 0.95,
+            "intrinsically_not_verifiable": False,
+            "outcome_precluded": True,
+            "condition_status": "not_applicable",
+            "outcome_date": "2022",
+            "outcome_date_evidence_id": evidence["evidence_id"],
+            "outcome_date_evidence": quote,
+            "evidence_uses": [{"evidence_id": evidence["evidence_id"], "quote": evidence["quote"]}],
+        }
+        if validator:
+            validator(value)
+        return LLMResponse(value=value, raw=json.dumps(value), model=self.model)
+
+
 def make_forecast(*, old_not_verifiable: bool = False):
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
@@ -213,6 +239,75 @@ class ScoringVerificationTests(unittest.TestCase):
             (run["id"], forecast_id),
         ).fetchone()
         self.assertEqual(tuple(evaluation), ("pending", "deadline_not_reached", "deadline_not_reached"))
+
+    def test_irreversible_preclusion_can_settle_a_future_deadline(self):
+        connection, run, forecast_id = make_forecast()
+        self.addCleanup(connection.close)
+        connection.execute(
+            """UPDATE forecasts SET subject=?, expected_outcome=?, canonical_summary=?,
+               deadline='2030', deadline_date='2030' WHERE id=?""",
+            (
+                "Vladimir Zhirinovsky",
+                "personally run as a candidate in the 2030 election",
+                "Vladimir Zhirinovsky will personally run as a candidate in the 2030 election.",
+                forecast_id,
+            ),
+        )
+        connection.commit()
+        result = SearchResult(
+            url="https://facts.example/zhirinovsky-death",
+            title="Biography",
+            snippet="Vladimir Zhirinovsky died on 6 April 2022.",
+            published_at="2022-04-07",
+        )
+        client = EarlyPreclusionClient()
+        page = fetched_page("Vladimir Zhirinovsky died on 6 April 2022.", result.url)
+        page.published_at = "2022-04-07"
+        with patch("predictor.scoring.fetch_url", return_value=page):
+            with redirect_stdout(StringIO()):
+                score_stage(connection, run, config(), FakeAdapter(results=[result]), client)
+        evaluation = connection.execute(
+            """SELECT status, deadline_status, maturity_status, model_result_json
+               FROM evaluations WHERE run_id=? AND forecast_id=?""",
+            (run["id"], forecast_id),
+        ).fetchone()
+        result_json = json.loads(evaluation["model_result_json"])
+        self.assertEqual(
+            (evaluation["status"], evaluation["deadline_status"], evaluation["maturity_status"]),
+            ("not_fulfilled", "deadline_not_reached", "outcome_settled"),
+        )
+        self.assertTrue(result_json["outcome_precluded"])
+
+    def test_unquoted_preclusion_does_not_override_a_future_deadline(self):
+        connection, run, forecast_id = make_forecast()
+        self.addCleanup(connection.close)
+        connection.execute(
+            "UPDATE forecasts SET deadline='2030', deadline_date='2030' WHERE id=?",
+            (forecast_id,),
+        )
+        connection.commit()
+        result = SearchResult(
+            url="https://facts.example/zhirinovsky-death",
+            title="Biography",
+            snippet="Vladimir Zhirinovsky died on 6 April 2022.",
+            published_at="2022-04-07",
+        )
+        page = fetched_page("Vladimir Zhirinovsky died on 6 April 2022.", result.url)
+        page.published_at = "2022-04-07"
+        with patch("predictor.scoring.fetch_url", return_value=page):
+            with redirect_stdout(StringIO()):
+                score_stage(
+                    connection, run, config(), FakeAdapter(results=[result]),
+                    EarlyPreclusionClient(exact_preclusion_quote=False),
+                )
+        evaluation = connection.execute(
+            """SELECT status, deadline_status, model_result_json
+               FROM evaluations WHERE run_id=? AND forecast_id=?""",
+            (run["id"], forecast_id),
+        ).fetchone()
+        result_json = json.loads(evaluation["model_result_json"])
+        self.assertEqual((evaluation["status"], evaluation["deadline_status"]), ("pending", "deadline_not_reached"))
+        self.assertFalse(result_json["outcome_precluded"])
 
     def test_conditional_forecast_with_proven_unmet_condition_is_not_failed(self):
         connection, run, forecast_id = make_forecast()
