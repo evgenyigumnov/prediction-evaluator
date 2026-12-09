@@ -16,11 +16,11 @@ from .dedup import deduplicate_stage
 from .discovery import build_adapter
 from .llm import OpenAICompatibleClient
 from .pipeline import (
-    StreamingExtractor, StageIncomplete, discover_stage, extract_stage, ingest_stage,
+    StreamingExtractor, StageIncomplete, discover_stage, extract_stage, ingest_stage, redate_stage,
     youtube_discovery_needed,
 )
 from .report import write_report
-from .scoring import import_evidence_file, override_status, score_stage
+from .scoring import import_evidence_file, override_status, refresh_date_dependent_evaluations, score_stage
 
 
 def _date_arg(value: str) -> str:
@@ -80,6 +80,10 @@ def _parser() -> argparse.ArgumentParser:
 
     report = sub.add_parser("report", help="Build or rebuild the Markdown report")
     _add_common(report)
+
+    redate = sub.add_parser("redate", help="Revalidate forecast dates from saved extraction and source text, then rebuild the full report")
+    _add_common(redate, run=False, person=False)
+    redate.add_argument("--run-id", required=True, help="Run whose dates should be recalculated")
 
     forecasts = sub.add_parser("forecasts", help="List canonical forecast IDs for evidence research")
     _add_common(forecasts)
@@ -253,6 +257,15 @@ def main(argv: list[str] | None = None) -> int:
             run = _resolve_run(args, connection)
             if args.command == "evaluate":
                 return _run_all(args, config, connection, run)
+            if args.command == "redate":
+                changed, verified = redate_stage(connection, run)
+                evaluations_changed = refresh_date_dependent_evaluations(connection, run["id"])
+                path = write_report(connection, run["id"], config)
+                print(f"Revalidated dates for {changed} mention(s); {verified} mention(s) now have a confirmed statement date.")
+                print(f"Updated date-dependent evaluations: {evaluations_changed}")
+                print(f"Run: {run['id']} ({get_run(connection, run['id'])['status']})")
+                print(f"Full report: {path}")
+                return 0
             adapter = build_adapter(config)
             client = OpenAICompatibleClient(config)
             if args.command == "discover":

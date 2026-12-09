@@ -262,6 +262,20 @@ class AggregateMetricsTests(unittest.TestCase):
                     validator(value)
                 return LLMResponse(value=value, raw=json.dumps(value, ensure_ascii=False), model=self.model)
 
+        class SourceTriageClient:
+            configured = True
+            model = "offline-source-triage-test"
+
+            def ask_json(self, _prompt, request_text, validator=None, **_kwargs):
+                candidates = json.loads(request_text)["candidates"]
+                value = {"decisions": [
+                    {"index": candidate["index"], "decision": "download", "reason": "Relevant offline fixture."}
+                    for candidate in candidates
+                ]}
+                if validator:
+                    validator(value)
+                return LLMResponse(value=value, raw=json.dumps(value), model=self.model)
+
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             config = AppConfig(values={
@@ -294,8 +308,12 @@ class AggregateMetricsTests(unittest.TestCase):
 
             self.assertEqual(len(make_discovery_query_plans(
                 person["full_name"], [], run["period_start"], run["period_end"], 1,
-            )), 1)
-            discover_stage(connection, get_run(connection, run["id"]), config, adapter)
+            )), 3)  # one period/genre plan plus the direct forecast and interview queries
+            with (
+                patch("predictor.pipeline.OpenAICompatibleClient", return_value=SourceTriageClient()),
+                patch("predictor.pipeline.search_youtube_videos", return_value=([], {}, {})),
+            ):
+                discover_stage(connection, get_run(connection, run["id"]), config, adapter)
 
             def fetch_source(url, _config):
                 text = statement_text if url.endswith("interview") else outcome_quote

@@ -23,12 +23,12 @@ from typing import Any
 from .config import AppConfig
 from .coverage import source_coverage_for_run
 from .concurrency import HostRequestLimiter
-from .db import log_search, mark_stage, save_evidence, utc_now
+from .db import json_value, log_search, mark_stage, save_evidence, utc_now
 from .discovery import SearchAdapter, SearchResult
 from .fetch import FetchError, FetchResult, fetch_url
 from .llm import OpenAICompatibleClient
 from .normalize import canonicalize_url, date_interval, exact_quote_in_text, is_definitely_before, is_not_after, normalize_deadline_date, parse_date, sha256_text, token_set
-from .pipeline import _date_evidence_matches, _prompt
+from .pipeline import _date_context_has_explicit_recording_marker, _date_evidence_matches, _prompt
 
 
 STATUSES = {
@@ -446,11 +446,100 @@ def _temporal_precedence_verified(
     quote = str(date_evidence.get("quote") or "")
     provenance = str(date_evidence.get("provenance") or "").strip()
     statement_precision = parse_date(statement_date)[1]
+    authenticated_primary = date_evidence.get("basis") == "authenticated_primary_artifact"
+    explicit_dated_recording = bool(
+        date_evidence.get("basis") == "explicit_dated_recording"
+        and provenance and quote
+        and _date_evidence_matches(statement_date, statement_precision, quote)
+        and _date_context_has_explicit_recording_marker(str(date_evidence.get("context") or ""))
+    )
     return bool(
-        date_evidence.get("basis") == "authenticated_primary_artifact"
+        (authenticated_primary or explicit_dated_recording)
         and provenance and quote
         and _date_evidence_matches(statement_date, statement_precision, quote)
     )
+
+
+def refresh_date_dependent_evaluations(connection: sqlite3.Connection, run_id: str) -> int:
+    """Refresh temporal eligibility and deadline labels after statement-date correction."""
+    rows = connection.execute(
+        """SELECT e.*, f.deadline, f.deadline_date, f.condition, f.canonical_id,
+           p.death_date FROM evaluations e JOIN forecasts f ON f.id=e.forecast_id
+           JOIN people p ON p.id=e.person_id WHERE e.run_id=?
+           AND e.id=(SELECT e2.id FROM evaluations e2 WHERE e2.run_id=e.run_id
+             AND e2.forecast_id=e.forecast_id ORDER BY e2.created_at DESC, e2.id DESC LIMIT 1)""",
+        (run_id,),
+    ).fetchall()
+    changed = 0
+    temporal_note = (
+        " Temporal eligibility is unverified: the evidence does not establish that this forecast was made or published before the outcome. "
+        "The factual assessment is retained, but it is excluded from success coefficients."
+    )
+    for row in rows:
+        root_id = str(row["canonical_id"])
+        member = connection.execute(
+            """SELECT earliest_verified_statement_date, date_confidence, date_evidence
+               FROM forecast_members WHERE forecast_id=? ORDER BY date_confidence DESC LIMIT 1""",
+            (root_id,),
+        ).fetchone()
+        source_publication_dates = [
+            source["published_at"] for source in connection.execute(
+                """SELECT DISTINCT s.published_at FROM forecast_members fm
+                   JOIN forecast_mentions m ON m.id=fm.mention_id JOIN sources s ON s.id=m.source_id
+                   WHERE fm.forecast_id=? AND m.run_id=? AND s.published_at IS NOT NULL""",
+                (root_id, run_id),
+            ).fetchall()
+        ]
+        statement_date = member["earliest_verified_statement_date"] if member and float(member["date_confidence"] or 0) >= 0.8 else None
+        date_confidence = float(member["date_confidence"] or 0) if member else 0
+        date_evidence = member["date_evidence"] if member else None
+        result_json = json_value(row["model_result_json"], {})
+        if not isinstance(result_json, dict):
+            result_json = {}
+        temporal_verified = str(row["status"]) in {"fulfilled", "partially_fulfilled", "not_fulfilled"} and _temporal_precedence_verified(
+            row["outcome_date"], statement_date, date_confidence,
+            source_publication_dates, row["death_date"], date_evidence,
+        )
+        temporal_status = "verified" if temporal_verified else "unverified"
+        forecast = {"deadline": row["deadline"], "deadline_date": row["deadline_date"]}
+        deadline_status = _deadline_status(forecast, row["as_of"])
+        status = str(row["status"])
+        if deadline_status == "deadline_not_reached" and status not in {"fulfilled", "condition_not_met", "not_verifiable"}:
+            status = "pending"
+        elif deadline_status != "deadline_not_reached" and status == "pending":
+            evidence_count = connection.execute(
+                "SELECT COUNT(*) FROM evaluation_evidence WHERE evaluation_id=?", (row["id"],)
+            ).fetchone()[0]
+            status = "insufficient_evidence" if evidence_count else "unclear"
+        condition_status = str(row["condition_status"] or ("unknown" if row["condition"] else "not_applicable"))
+        intrinsically_not_verifiable = bool(result_json.get("intrinsically_not_verifiable", False))
+        maturity_status = _maturity_status(status, deadline_status, condition_status, intrinsically_not_verifiable)
+        rationale = str(row["rationale"] or "")
+        if temporal_verified:
+            rationale = rationale.replace(temporal_note, "")
+        elif status in {"fulfilled", "partially_fulfilled", "not_fulfilled"} and temporal_note not in rationale:
+            rationale += temporal_note
+        result_json.update({
+            "status": status,
+            "rationale": rationale,
+            "temporal_status": temporal_status,
+            "deadline_status": deadline_status,
+            "condition_status": condition_status,
+            "maturity_status": maturity_status,
+        })
+        new_values = (status, rationale, temporal_status, deadline_status, condition_status, maturity_status,
+                      json.dumps(result_json, ensure_ascii=False), row["id"])
+        old_values = (row["status"], row["rationale"], row["temporal_status"], row["deadline_status"],
+                      row["condition_status"], row["maturity_status"], row["model_result_json"])
+        if old_values != new_values[:-1]:
+            changed += 1
+        connection.execute(
+            """UPDATE evaluations SET status=?, rationale=?, temporal_status=?, deadline_status=?,
+               condition_status=?, maturity_status=?, model_result_json=? WHERE id=?""",
+            new_values,
+        )
+    connection.commit()
+    return changed
 
 
 def score_stage(

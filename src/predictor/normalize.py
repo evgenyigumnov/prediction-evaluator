@@ -44,6 +44,31 @@ def parse_date(value: object) -> tuple[str | None, str]:
             return datetime.strptime(raw, fmt).date().isoformat(), "day"
         except ValueError:
             continue
+    russian_months = {
+        "января": 1, "январь": 1, "февраля": 2, "февраль": 2,
+        "марта": 3, "март": 3, "апреля": 4, "апрель": 4,
+        "мая": 5, "май": 5, "июня": 6, "июнь": 6,
+        "июля": 7, "июль": 7, "августа": 8, "август": 8,
+        "сентября": 9, "сентябрь": 9, "октября": 10, "октябрь": 10,
+        "ноября": 11, "ноябрь": 11, "декабря": 12, "декабрь": 12,
+    }
+    russian_date = re.fullmatch(
+        r"(?:(?P<day>\d{1,2})\s+(?P<month>[А-Яа-яЁё]+)\s+(?P<year>\d{4})|"
+        r"(?P<month_first>[А-Яа-яЁё]+)\s+(?P<day_first>\d{1,2}),?\s+(?P<year_first>\d{4}))"
+        r"(?:\s*(?:года|г\.?))?",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if russian_date:
+        month_word = (russian_date.group("month") or russian_date.group("month_first")).casefold()
+        month = russian_months.get(month_word)
+        day = int(russian_date.group("day") or russian_date.group("day_first"))
+        year = int(russian_date.group("year") or russian_date.group("year_first"))
+        if month:
+            try:
+                return date(year, month, day).isoformat(), "day"
+            except ValueError:
+                pass
     # RFC 2822 dates are common in feeds and email-like metadata.
     try:
         from email.utils import parsedate_to_datetime

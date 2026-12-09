@@ -63,7 +63,7 @@ DISCOVERY_GENRES: tuple[tuple[str, str], ...] = (
     ("archive", "archive OR архив OR запись"),
     ("contemporaneous_press", "newspaper OR газета OR интервью"),
 )
-MAX_YOUTUBE_VIDEOS_PER_RUN = 100
+MAX_YOUTUBE_VIDEOS_PER_RUN = 30
 MAX_DISCOVERY_QUERY_CHARS = 180
 MAX_URLENCODED_DISCOVERY_QUERY_CHARS = 1400
 

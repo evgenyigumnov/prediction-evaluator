@@ -4,6 +4,7 @@ import sqlite3
 import unittest
 import json
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from predictor.config import AppConfig
 from predictor.coverage import source_coverage_for_run
@@ -20,6 +21,21 @@ from predictor.discovery import (
 )
 from predictor.llm import LLMResponse
 from predictor.pipeline import StageIncomplete, _extract_source_worker, discover_stage, extract_stage
+
+
+class AllowSourceTriageClient:
+    configured = True
+    model = "source-coverage-triage-test"
+
+    def ask_json(self, _prompt, request_text, validator=None, **_kwargs):
+        candidates = json.loads(request_text)["candidates"]
+        value = {"decisions": [
+            {"index": candidate["index"], "decision": "download", "reason": "Kept for the discovery fixture."}
+            for candidate in candidates
+        ]}
+        if validator:
+            validator(value)
+        return LLMResponse(value=value, raw=json.dumps(value), model=self.model)
 
 
 class SourceCoverageTests(unittest.TestCase):
@@ -47,11 +63,13 @@ class SourceCoverageTests(unittest.TestCase):
         plans = make_discovery_query_plans(
             "Владимир Жириновский", ["Жириновский", "Vladimir Zhirinovsky"], "1991-01-01", "2010-12-31", 32,
         )
-        self.assertEqual(len(plans), 16)
-        self.assertEqual({plan.period_stratum for plan in plans}, {
+        self.assertEqual(len(plans), 18)  # 16 period/genre plans plus two direct person queries
+        self.assertEqual({plan.period_stratum for plan in plans if plan.period_stratum is not None}, {
             "1991-1995", "1996-2000", "2001-2005", "2006-2010",
         })
-        self.assertEqual({plan.genre for plan in plans}, {genre for genre, _ in DISCOVERY_GENRES})
+        self.assertEqual({plan.genre for plan in plans}, {
+            *(genre for genre, _ in DISCOVERY_GENRES), "direct_forecast", "direct_interview",
+        })
         self.assertTrue(all(plan.purpose == "discovery" for plan in plans))
         self.assertTrue(all(len(plan.query) <= MAX_DISCOVERY_QUERY_CHARS for plan in plans))
         self.assertTrue(all(
@@ -74,12 +92,15 @@ class SourceCoverageTests(unittest.TestCase):
         plans = make_discovery_query_plans(
             "Expert", [], "1991-01-01", "2010-12-31", 4,
         )
-        self.assertEqual([plan.period_stratum for plan in plans], [
+        period_plans = [plan for plan in plans if plan.period_stratum is not None]
+        direct_plans = [plan for plan in plans if plan.period_stratum is None]
+        self.assertEqual([plan.period_stratum for plan in period_plans], [
             "1991-1995", "1996-2000", "2001-2005", "2006-2010",
         ])
-        self.assertEqual(len({plan.genre for plan in plans}), 4)
+        self.assertEqual(len({plan.genre for plan in period_plans}), 4)
+        self.assertEqual([plan.genre for plan in direct_plans], ["direct_forecast", "direct_interview"])
         sparse = make_discovery_query_plans("Expert", [], "1981-01-01", "2021-12-31", 3)
-        self.assertEqual([plan.period_stratum for plan in sparse], [
+        self.assertEqual([plan.period_stratum for plan in sparse if plan.period_stratum is not None], [
             "1981-1985", "2001-2005", "2021-2021",
         ])
 
@@ -176,7 +197,11 @@ class SourceCoverageTests(unittest.TestCase):
             "maxCompletenessAuditQueries": 1,
             "discoveryWorkers": 1,
         }})
-        count = discover_stage(self.connection, self.run, config, Adapter())
+        with (
+            patch("predictor.pipeline.OpenAICompatibleClient", return_value=AllowSourceTriageClient()),
+            patch("predictor.pipeline.search_youtube_videos", return_value=([], {}, {})),
+        ):
+            count = discover_stage(self.connection, self.run, config, Adapter())
         self.assertEqual(count, 2)
         sources = self.connection.execute(
             """SELECT s.url,s.published_at,s.source_type,rs.discovery_purpose
@@ -258,7 +283,11 @@ class SourceCoverageTests(unittest.TestCase):
                 return [SearchResult(url="https://archive.example/success")]
 
         config = AppConfig(values={"pipeline": {"maxSearchQueries": 2, "discoveryWorkers": 1}})
-        count = discover_stage(self.connection, self.run, config, FlakyAdapter())
+        with (
+            patch("predictor.pipeline.OpenAICompatibleClient", return_value=AllowSourceTriageClient()),
+            patch("predictor.pipeline.search_youtube_videos", return_value=([], {}, {})),
+        ):
+            count = discover_stage(self.connection, self.run, config, FlakyAdapter())
         self.assertGreaterEqual(count, 1)
         self.assertEqual(self.run["id"], self.connection.execute(
             "SELECT id FROM runs WHERE id=?", (self.run["id"],)
@@ -277,7 +306,11 @@ class SourceCoverageTests(unittest.TestCase):
                 raise RuntimeError("provider unavailable")
 
         config = AppConfig(values={"pipeline": {"maxSearchQueries": 1, "discoveryWorkers": 1}})
-        with self.assertRaisesRegex(StageIncomplete, "All configured discovery queries failed"):
+        with (
+            patch("predictor.pipeline.OpenAICompatibleClient", return_value=AllowSourceTriageClient()),
+            patch("predictor.pipeline.search_youtube_videos", return_value=([], {}, {})),
+            self.assertRaisesRegex(StageIncomplete, "All configured discovery queries failed"),
+        ):
             discover_stage(self.connection, self.run, config, DeadAdapter())
         self.assertEqual(self.connection.execute(
             "SELECT discover_status FROM runs WHERE id=?", (self.run["id"],)

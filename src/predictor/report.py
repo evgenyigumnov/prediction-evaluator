@@ -63,6 +63,15 @@ def _run_forecasts(connection: sqlite3.Connection, run_id: str) -> list[dict[str
         ).fetchall()
         if not mentions:
             continue
+        rendered_mentions: list[dict[str, Any]] = []
+        for mention in mentions:
+            mention_data = dict(mention)
+            extraction = json_value(mention_data.get("extraction_json"), {})
+            if not isinstance(extraction, dict):
+                extraction = {}
+            mention_data["quote_type"] = str(extraction.get("quote_type") or "verbatim")
+            mention_data["quote_verification"] = extraction.get("source_support_verification")
+            rendered_mentions.append(mention_data)
         first = next((row for row in mentions if row["earliest_verified_statement_date"] and row["verified_date_confidence"] >= 0.8), mentions[0])
         first_date = first["earliest_verified_statement_date"] if first["verified_date_confidence"] >= 0.8 else None
         precision = first["verified_date_precision"] if first_date else "unknown"
@@ -103,7 +112,7 @@ def _run_forecasts(connection: sqlite3.Connection, run_id: str) -> list[dict[str
                 "geography": forecast["geography"] if "geography" in forecast.keys() else None,
                 "quantitative_parameters": forecast["quantitative_parameters"] if "quantitative_parameters" in forecast.keys() else None,
                 "horizon": forecast["horizon"] if "horizon" in forecast.keys() else None,
-                "mentions": mentions,
+                "mentions": rendered_mentions,
                 "first_date": first_date,
                 "first_precision": precision or "unknown",
                 "first_date_basis": first_date_basis,
@@ -347,12 +356,22 @@ def _render(connection: sqlite3.Connection, run: sqlite3.Row, forecasts: list[di
                 out.append(f"  - Тип речевого акта: `{mention['speech_act'] or 'legacy_unclassified'}`.")
                 if mention["transcript_source"]:
                     out.append(f"  - Опубликованный транскрипт: {_markdown_link('ссылка', mention['transcript_source'])}.")
+                quote_type = mention.get("quote_type", "verbatim")
                 if mention["quote"]:
-                    out.append(f"  - Цитата: “{mention['quote'].replace(chr(10), ' ')}”")
-                if mention["parent_quote"] and mention["parent_quote"] != mention["quote"]:
-                    out.append(f"  - Parent utterance: “{mention['parent_quote'].replace(chr(10), ' ')}”")
-                if mention["parent_context"]:
-                    out.append(f"  - Parent context: “{mention['parent_context'].replace(chr(10), ' ')}”")
+                    quote_text = mention["quote"].replace(chr(10), " ")
+                    if quote_type == "llm_paraphrase":
+                        out.append(f"  - LLM-verified paraphrase (not a verbatim quote): {quote_text}")
+                    elif quote_type == "llm_verified_verbatim":
+                        out.append(f"  - LLM-identified wording (LLM marked verbatim; no CPU exact match): {quote_text}")
+                    else:
+                        out.append(f"  - Source quote: {quote_text}")
+                    verification = mention.get("quote_verification")
+                    if isinstance(verification, dict) and verification.get("rationale"):
+                        out.append(f"  - LLM support check: {verification['rationale']}")
+                if quote_type == "verbatim" and mention["parent_quote"] and mention["parent_quote"] != mention["quote"]:
+                    out.append(f"  - Parent utterance: {mention['parent_quote'].replace(chr(10), ' ')}")
+                if quote_type == "verbatim" and mention["parent_context"]:
+                    out.append(f"  - Parent context: {mention['parent_context'].replace(chr(10), ' ')}")
                 dependencies = json_value(mention["dependencies_json"], [])
                 if dependencies:
                     rendered_dependencies = "; ".join(
@@ -406,11 +425,22 @@ def _render(connection: sqlite3.Connection, run: sqlite3.Row, forecasts: list[di
             out.append(f"### `{row['speech_act']}` — {row['summary'] or row['exclusion_reason']}")
             out.append("")
             out.append(f"- Источник: {_markdown_link(title, row['url'])}; публикация: {row['published_at'] or 'неизвестна'}; место: {row['locator']}.")
-            out.append(f"- Цитата: “{row['quote'].replace(chr(10), ' ')}”")
-            if row["parent_quote"] != row["quote"]:
-                out.append(f"- Полное высказывание: “{row['parent_quote'].replace(chr(10), ' ')}”")
-            if row["parent_context"]:
-                out.append(f"- Контекст: “{row['parent_context'].replace(chr(10), ' ')}”")
+            extraction = json_value(row["extraction_json"], {})
+            quote_type = str(extraction.get("quote_type") or "verbatim") if isinstance(extraction, dict) else "verbatim"
+            quote_text = row["quote"].replace(chr(10), " ")
+            if quote_type == "llm_paraphrase":
+                out.append(f"- LLM-verified paraphrase (not a verbatim quote): {quote_text}")
+            elif quote_type == "llm_verified_verbatim":
+                out.append(f"- LLM-identified wording (LLM marked verbatim; no CPU exact match): {quote_text}")
+            else:
+                out.append(f"- Source quote: {quote_text}")
+            verification = extraction.get("source_support_verification") if isinstance(extraction, dict) else None
+            if isinstance(verification, dict) and verification.get("rationale"):
+                out.append(f"- LLM presence check: {verification['rationale']}")
+            if quote_type == "verbatim" and row["parent_quote"] != row["quote"]:
+                out.append(f"- Parent utterance: {row['parent_quote'].replace(chr(10), ' ')}")
+            if quote_type == "verbatim" and row["parent_context"]:
+                out.append(f"- Parent context: {row['parent_context'].replace(chr(10), ' ')}")
             out.append(f"- Основание исключения: {row['exclusion_reason']} (атрибуция: `{row['attribution']}`).")
             out.append("")
     out.extend(["## Охват и ограничения", ""])

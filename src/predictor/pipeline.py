@@ -25,6 +25,7 @@ from .discovery import (
 from .fetch import FetchError, fetch_url, is_youtube_url
 from .llm import LLMError, OpenAICompatibleClient
 from .normalize import (
+    canonicalize_url,
     date_interval,
     exact_quote_in_text,
     find_quote_span,
@@ -100,6 +101,125 @@ def _save_search_results(
             # Invalid URLs remain visible in the search log; they are not fetched.
             log_search(connection, run["id"], result.query or provider, result.provider or provider, "discovery", 0, "invalid_result", str(exc))
     return added
+
+
+def _triage_search_results(
+    connection: sqlite3.Connection,
+    run: sqlite3.Row,
+    person_name: str,
+    results: list[SearchResult],
+    config: AppConfig,
+) -> tuple[list[SearchResult], list[str]]:
+    """Ask the LLM which search results are worth downloading before saving them."""
+    if not results:
+        return [], []
+    client = OpenAICompatibleClient(config)
+    if not client.configured:
+        return [], ["LLM source triage is not configured; no unreviewed candidates were saved"]
+
+    settings = config.section("pipeline")
+    batch_size = max(1, int(settings.get("sourceTriageBatchSize", 20)))
+    groups: dict[str, dict[str, Any]] = {}
+    result_keys: list[str] = []
+    for position, result in enumerate(results):
+        try:
+            key = canonicalize_url(result.url)
+        except (TypeError, ValueError):
+            key = f"invalid-url-{position}"
+        result_keys.append(key)
+        group = groups.setdefault(key, {
+            "candidate": {
+                "url": result.url,
+                "title": result.title or "",
+                "author_or_channel": result.author or "",
+                "published_at": result.published_at,
+                "source_type": _guess_source_type(result.url),
+                "source_genre": result.source_genre,
+                "source_role": result.source_role,
+                "authorship_status": result.authorship_status,
+                "provider": result.provider,
+                "queries": [],
+                "snippets": [],
+            },
+        })
+        candidate = group["candidate"]
+        if result.query and result.query not in candidate["queries"]:
+            candidate["queries"].append(result.query)
+        snippet = " ".join(str(result.snippet or "").split())[:1200]
+        if snippet and snippet not in candidate["snippets"] and len(candidate["snippets"]) < 3:
+            candidate["snippets"].append(snippet)
+        if not candidate["title"] and result.title:
+            candidate["title"] = result.title
+        if not candidate["author_or_channel"] and result.author:
+            candidate["author_or_channel"] = result.author
+
+    candidates = list(groups.items())
+    prompt = _prompt("triage_sources.md")
+    prompt_version = sha256_text(prompt)[:16]
+    approved: set[str] = set()
+    errors: list[str] = []
+    for batch_number, start in enumerate(range(0, len(candidates), batch_size), start=1):
+        batch = candidates[start:start + batch_size]
+        request_candidates = [
+            {**group["candidate"], "index": index}
+            for index, (_, group) in enumerate(batch)
+        ]
+        request_json = json.dumps({
+            "person": person_name,
+            "period_start": run["period_start"],
+            "period_end": run["period_end"],
+            "candidates": request_candidates,
+        }, ensure_ascii=False)
+
+        def validate_triage(value: dict[str, Any]) -> None:
+            decisions = value.get("decisions")
+            if not isinstance(decisions, list) or len(decisions) != len(batch):
+                raise ValueError("Expected one source-triage decision per candidate")
+            seen: set[int] = set()
+            for decision in decisions:
+                if not isinstance(decision, dict):
+                    raise ValueError("Each source-triage decision must be an object")
+                index = decision.get("index")
+                if type(index) is not int or index < 0 or index >= len(batch) or index in seen:
+                    raise ValueError("Source-triage decisions must use each candidate index exactly once")
+                if str(decision.get("decision") or "").strip().lower() not in {"download", "skip"}:
+                    raise ValueError(f"Candidate {index} decision must be download or skip")
+                if not str(decision.get("reason") or "").strip():
+                    raise ValueError(f"Candidate {index} requires a reason")
+                seen.add(index)
+            if seen != set(range(len(batch))):
+                raise ValueError("Source-triage response omitted one or more candidates")
+
+        try:
+            response = client.ask_json(prompt, request_json, validate_triage)
+        except (LLMError, ValueError, OSError) as exc:
+            error = str(exc)
+            errors.append(f"source triage batch {batch_number} failed; dropped {len(batch)} unreviewed candidate(s): {error}")
+            connection.execute(
+                """INSERT INTO prompt_runs(run_id, operation, subject_id, prompt_version, model,
+                   request_json, status, error, created_at)
+                   VALUES (?, 'source_triage', ?, ?, ?, ?, 'failed', ?, ?)""",
+                (run["id"], f"batch-{batch_number}", prompt_version, client.model,
+                 request_json, error, utc_now()),
+            )
+            connection.commit()
+            continue
+
+        connection.execute(
+            """INSERT INTO prompt_runs(run_id, operation, subject_id, prompt_version, model,
+               request_json, response_raw, status, created_at)
+               VALUES (?, 'source_triage', ?, ?, ?, ?, ?, 'complete', ?)""",
+            (run["id"], f"batch-{batch_number}", prompt_version, response.model,
+             request_json, response.raw, utc_now()),
+        )
+        connection.commit()
+        for decision in response.value["decisions"]:
+            if str(decision["decision"]).strip().lower() == "download":
+                approved.add(batch[decision["index"]][0])
+
+    # Only explicitly approved results proceed to source persistence and ingestion.
+    kept = [result for result, key in zip(results, result_keys) if key in approved]
+    return kept, errors
 
 
 def _guess_source_type(url: str) -> str:
@@ -266,11 +386,19 @@ def discover_stage(
         message = "No search adapter was supplied. Enable the built-in provider chain or provide --import-file with JSONL/CSV results."
         mark_stage(connection, run["id"], "discover", "incomplete", message)
         raise StageIncomplete(message)
+    results, triage_errors = _triage_search_results(
+        connection, run, person["full_name"], results, config,
+    )
+    errors.extend(triage_errors)
     newly_attached = _save_search_results(connection, run, results, adapter.provider if adapter else "file-import")
     count = connection.execute("SELECT COUNT(*) FROM run_sources WHERE run_id=?", (run["id"],)).fetchone()[0]
     if errors:
         mark_stage(connection, run["id"], "discover", "partial", "; ".join(errors[:5]))
         if count == 0 and imported_count == 0:
+            if triage_errors:
+                raise StageIncomplete(
+                    "No candidates passed pre-download LLM triage: " + "; ".join(triage_errors[:3])
+                )
             raise StageIncomplete("All configured discovery queries failed: " + "; ".join(errors[:3]))
     else:
         mark_stage(connection, run["id"], "discover", "complete")
@@ -539,6 +667,167 @@ def _validate_extraction(value: dict[str, Any]) -> None:
             raise ValueError(f"excluded statement {position} has unsupported attribution {attribution!r}")
 
 
+def _repair_unmatched_extraction_quotes(
+    value: dict[str, Any],
+    fragment: str,
+    person_name: str,
+    client: OpenAICompatibleClient,
+) -> dict[str, Any]:
+    """Use the LLM as a semantic fallback when CPU exact-text lookup misses."""
+    forecasts = value.get("forecasts", [])
+    excluded = value.get("excluded_statements", [])
+    needs_repair = False
+    for item in [*forecasts, *excluded]:
+        if not exact_quote_in_text(str(item.get("quote") or ""), fragment):
+            needs_repair = True
+            break
+        parent_quote = str(item.get("parent_quote") or item.get("quote") or "")
+        parent_context = str(item.get("parent_context") or "")
+        if not exact_quote_in_text(parent_quote, fragment) or (
+            parent_context and not exact_quote_in_text(parent_context, fragment)
+        ):
+            needs_repair = True
+            break
+    if not needs_repair:
+        return {"value": value}
+
+    prompt = _prompt("verify_extraction_support.md")
+    prompt_version = sha256_text(prompt)[:16]
+    request = {
+        "person": person_name,
+        "source_fragment": fragment,
+        "forecasts": [
+            {
+                "index": index,
+                "summary": item.get("summary", ""),
+                "subject": item.get("subject", ""),
+                "expected_outcome": item.get("expected_outcome", ""),
+                "condition": item.get("condition", ""),
+                "deadline": item.get("deadline", ""),
+                "speech_act": item.get("speech_act", ""),
+                "attribution": item.get("attribution", ""),
+                "candidate_quote": item.get("quote", ""),
+                "parent_statement_id": item.get("parent_statement_id", f"p{index + 1}"),
+                "parent_quote": item.get("parent_quote", ""),
+                "parent_context": item.get("parent_context", ""),
+            }
+            for index, item in enumerate(forecasts)
+        ],
+        "excluded_statements": [
+            {
+                "index": index,
+                "candidate_quote": item.get("quote", ""),
+                "speech_act": item.get("speech_act", ""),
+                "exclusion_reason": item.get("exclusion_reason", ""),
+                "attribution": item.get("attribution", ""),
+                "parent_statement_id": item.get("parent_statement_id", f"x{index + 1}"),
+                "parent_quote": item.get("parent_quote", ""),
+                "parent_context": item.get("parent_context", ""),
+            }
+            for index, item in enumerate(excluded)
+        ],
+    }
+    request_json = json.dumps(request, ensure_ascii=False)
+
+    def validate(value: dict[str, Any]) -> None:
+        def indexed(rows: Any, expected_count: int, label: str) -> dict[int, dict[str, Any]]:
+            if not isinstance(rows, list) or len(rows) != expected_count:
+                raise ValueError(f"Expected one {label} result per candidate")
+            parsed: dict[int, dict[str, Any]] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ValueError(f"Each {label} result must be an object")
+                index = row.get("index")
+                if type(index) is not int or index < 0 or index >= expected_count or index in parsed:
+                    raise ValueError(f"{label} results must use each candidate index exactly once")
+                parsed[index] = row
+            if set(parsed) != set(range(expected_count)):
+                raise ValueError(f"{label} response omitted one or more candidates")
+            return parsed
+
+        forecast_results = indexed(value.get("forecasts"), len(forecasts), "forecast")
+        for index, row in forecast_results.items():
+            if str(row.get("support") or "").strip().lower() not in {"supported", "unsupported", "unclear"}:
+                raise ValueError(f"Forecast {index} support must be supported, unsupported, or unclear")
+            if not str(row.get("reason") or "").strip():
+                raise ValueError(f"Forecast {index} requires a support rationale")
+            if str(row.get("support") or "").strip().lower() == "supported":
+                if str(row.get("evidence_kind") or "").strip().lower() not in {"verbatim", "paraphrase"}:
+                    raise ValueError(f"Supported forecast {index} requires an evidence kind")
+                if not str(row.get("evidence_text") or "").strip():
+                    raise ValueError(f"Supported forecast {index} requires evidence text")
+
+        excluded_results = indexed(value.get("excluded_statements"), len(excluded), "excluded-statement")
+        for index, row in excluded_results.items():
+            if not isinstance(row.get("present"), bool):
+                raise ValueError(f"Excluded statement {index} requires a present boolean")
+            if not str(row.get("reason") or "").strip():
+                raise ValueError(f"Excluded statement {index} requires a rationale")
+            if row["present"]:
+                if str(row.get("evidence_kind") or "").strip().lower() not in {"verbatim", "paraphrase"}:
+                    raise ValueError(f"Present excluded statement {index} requires an evidence kind")
+                if not str(row.get("evidence_text") or "").strip():
+                    raise ValueError(f"Present excluded statement {index} requires evidence text")
+
+    try:
+        response = client.ask_json(prompt, request_json, validate)
+    except (LLMError, ValueError, OSError) as exc:
+        return {
+            "value": {"forecasts": [], "excluded_statements": []},
+            "request_json": request_json,
+            "prompt_version": prompt_version,
+            "error": str(exc),
+        }
+
+    forecast_results = {row["index"]: row for row in response.value["forecasts"]}
+    verified_forecasts: list[dict[str, Any]] = []
+    for index, item in enumerate(forecasts):
+        decision = forecast_results[index]
+        if str(decision["support"]).strip().lower() != "supported":
+            continue
+        verified = dict(item)
+        verified["quote"] = str(decision["evidence_text"]).strip()
+        verified["parent_quote"] = str(decision.get("parent_text") or decision["evidence_text"]).strip()
+        verified["parent_context"] = str(decision.get("parent_context") or "").strip()
+        evidence_kind = str(decision["evidence_kind"]).strip().lower()
+        verified["quote_type"] = "llm_verified_verbatim" if evidence_kind == "verbatim" else "llm_paraphrase"
+        verified["source_support_verification"] = {
+            "method": "llm_semantic_fallback",
+            "status": "supported",
+            "evidence_kind": evidence_kind,
+            "rationale": str(decision["reason"]).strip(),
+        }
+        verified_forecasts.append(verified)
+
+    excluded_results = {row["index"]: row for row in response.value["excluded_statements"]}
+    verified_excluded: list[dict[str, Any]] = []
+    for index, item in enumerate(excluded):
+        decision = excluded_results[index]
+        if not decision["present"]:
+            continue
+        verified = dict(item)
+        verified["quote"] = str(decision["evidence_text"]).strip()
+        verified["parent_quote"] = str(decision.get("parent_text") or decision["evidence_text"]).strip()
+        verified["parent_context"] = str(decision.get("parent_context") or "").strip()
+        evidence_kind = str(decision["evidence_kind"]).strip().lower()
+        verified["quote_type"] = "llm_verified_verbatim" if evidence_kind == "verbatim" else "llm_paraphrase"
+        verified["source_support_verification"] = {
+            "method": "llm_semantic_fallback",
+            "status": "present",
+            "evidence_kind": evidence_kind,
+            "rationale": str(decision["reason"]).strip(),
+        }
+        verified_excluded.append(verified)
+
+    return {
+        "value": {"forecasts": verified_forecasts, "excluded_statements": verified_excluded},
+        "request_json": request_json,
+        "response_raw": response.raw,
+        "model": response.model,
+        "prompt_version": prompt_version,
+    }
+
+
 def _prompt(name: str) -> str:
     return (Path(__file__).parent / "prompts" / name).read_text(encoding="utf-8")
 
@@ -571,6 +860,7 @@ def _source_fallback_date(source: sqlite3.Row | dict[str, Any], death_date: str 
         text_content = str(source.get("text_content") or "")
     else:
         text_content = str(source["text_content"] or "") if "text_content" in source.keys() else ""
+    evidence_context = _date_evidence_context(evidence_quote, text_content) if evidence_quote and text_content else evidence_quote
     quote_is_valid = bool(
         spoken_at and isinstance(confidence, (int, float)) and confidence >= 0.8
         and evidence_quote and text_content
@@ -599,14 +889,20 @@ def _source_fallback_date(source: sqlite3.Row | dict[str, Any], death_date: str 
         }
     authenticated_primary = evidence_basis == "authenticated_primary_artifact" and bool(provenance)
     contemporaneous = _contemporaneous_statement_date(str(spoken_at), precision, source["published_at"])
-    quote_has_statement_context = _date_quote_has_statement_context(evidence_quote)
+    explicit_dated_recording = bool(
+        _date_context_has_explicit_recording_marker(evidence_context)
+        and _date_quote_is_in_source_header(evidence_quote, text_content)
+        and (not source["published_at"] or contemporaneous)
+    )
+    quote_has_statement_context = _date_quote_has_statement_context(evidence_context)
     if quote_is_valid and (
-        authenticated_primary or (contemporaneous and quote_has_statement_context)
+        authenticated_primary or explicit_dated_recording or (contemporaneous and quote_has_statement_context)
     ):
         return spoken_at, precision, float(confidence), {
-            "basis": evidence_basis if authenticated_primary else "contemporaneous_source_quote",
+            "basis": evidence_basis if authenticated_primary else "explicit_dated_recording" if explicit_dated_recording else "contemporaneous_source_quote",
             "quote": evidence_quote,
-            "provenance": provenance or None, "imported_spoken_date": True,
+            "context": evidence_context if explicit_dated_recording else None,
+            "provenance": provenance or str(source["url"]), "imported_spoken_date": True,
             "source_url": source["url"], "source_title": source["title"],
             "source_publication_date": source["published_at"],
         }
@@ -665,9 +961,156 @@ def _date_quote_has_statement_context(quote: str) -> bool:
         "\u0441\u043a\u0430\u0437", "\u0437\u0430\u044f\u0432",
         "\u0432\u044b\u0441\u0442\u0443\u043f", "\u0438\u043d\u0442\u0435\u0440\u0432\u044c\u044e",
         "\u0437\u0430\u043f\u0438\u0441", "\u0441\u0442\u0435\u043d\u043e\u0433\u0440\u0430\u043c",
-        "\u0440\u0435\u0447",
+        "\u0440\u0435\u0447", "\u044d\u0444\u0438\u0440", "\u0442\u0440\u0430\u043d\u0441\u043b\u044f\u0446",
     )
     return any(marker in folded for marker in utterance_markers)
+
+
+def _date_evidence_context(evidence: str, source_text: str, radius: int = 220) -> str:
+    """Return the local source passage around an exact date quote."""
+    span = find_quote_span(evidence, source_text) if evidence and source_text else None
+    if not span:
+        return evidence
+    start, end = span
+    return source_text[max(0, start - radius):min(len(source_text), end + radius)]
+
+
+def _date_quote_is_in_source_header(evidence: str, source_text: str, max_header_chars: int = 4000) -> bool:
+    """Only treat source-level recording dates as global metadata before transcript text."""
+    span = find_quote_span(evidence, source_text) if evidence and source_text else None
+    if not span:
+        return False
+    header_end = min(len(source_text), max_header_chars)
+    transcript_marker = re.search(
+        r"(?:\[\s*\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\s*\]|^\s*\d{1,2}:\d{2}:\d{2}\s*$)",
+        source_text, flags=re.MULTILINE,
+    )
+    if transcript_marker:
+        header_end = min(header_end, transcript_marker.start())
+    return span[0] < header_end
+
+
+def _date_context_has_explicit_recording_marker(context: str) -> bool:
+    """Recognize source text that explicitly dates an interview, recording, or broadcast."""
+    folded = " ".join(context.casefold().split())
+    patterns = (
+        r"\b(?:в эфире|эфир|интервью|выступлен\w*|трансляц\w*|стенограмм\w*|транскрипт\w*|запис\w*|выпуск)\b.{0,160}\b(?:от|датирован\w*|состоял\w*)\b",
+        r"\b(?:дата\s+(?:эфира|интервью|записи|выступления|трансляции))\s*[:—-]",
+        r"\b(?:broadcast|recording|interview|speech|transcript|episode)\b.{0,160}\b(?:on|from|dated)\b",
+        r"\b(?:date\s+of|recorded\s+on|broadcast\s+on|interview\s+on|transcript\s+from)\b",
+    )
+    return any(re.search(pattern, folded) for pattern in patterns)
+
+
+def _direct_statement_date_from_source_text(source_text: str) -> tuple[str | None, str, str]:
+    """Find a date explicitly attached to a recording or utterance in source text."""
+    header_end = min(len(source_text), 4000)
+    transcript_marker = re.search(
+        r"(?:\[\s*\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\s*\]|^\s*\d{1,2}:\d{2}:\d{2}\s*$)",
+        source_text, flags=re.MULTILINE,
+    )
+    if transcript_marker:
+        header_end = min(header_end, transcript_marker.start())
+    source_header = source_text[:header_end]
+    date_token = (
+        r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{4}|"
+        r"\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|"
+        r"january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{4}|"
+        r"(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|"
+        r"january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2},?\s+\d{4}|"
+        r"(?:19|20|21)\d{2})"
+    )
+    patterns = (
+        rf"\b(?:в эфире|эфир|интервью|выступлен\w*|трансляц\w*|стенограмм\w*|транскрипт\w*|запис\w*|выпуск)\b[^\n.!?]{{0,180}}?\bот\s+({date_token})",
+        rf"\b(?:дата\s+(?:эфира|интервью|записи|выступления|трансляции))\s*[:—-]?\s*({date_token})",
+        rf"\b(?:broadcast|recording|interview|speech|transcript|episode)\b[^\n.!?]{{0,180}}?\b(?:on|from|dated)\s+({date_token})",
+        rf"\b(?:date\s+of\s+(?:the\s+)?(?:broadcast|recording|interview|speech)|recorded\s+on|broadcast\s+on|interview\s+on|transcript\s+from)\s*[:—-]?\s*({date_token})",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, source_header, flags=re.IGNORECASE)
+        if not match:
+            continue
+        candidate, precision = parse_date(match.group(1))
+        if candidate and precision in {"year", "month", "day"}:
+            return candidate, precision, match.group(1)
+    return None, "unknown", ""
+
+
+def _resolve_statement_date_candidate(
+    source: sqlite3.Row | dict[str, Any],
+    candidate_date: str | None,
+    candidate_precision: str,
+    date_quote: str,
+    death_date: str | None,
+) -> tuple[str | None, str, float, dict[str, Any]]:
+    """Validate an extracted date against its exact quote and source context."""
+    text_content = str(source.get("text_content") or "") if isinstance(source, dict) else str(source["text_content"] or "") if "text_content" in source.keys() else ""
+    candidate_quote_valid = bool(
+        candidate_date and date_quote and text_content
+        and exact_quote_in_text(date_quote, text_content)
+        and _date_evidence_matches(candidate_date, candidate_precision, date_quote)
+    )
+    candidate_context = _date_evidence_context(date_quote, text_content) if candidate_quote_valid else date_quote
+    candidate_rejected_after_death = bool(
+        candidate_date and death_date and not is_not_after(candidate_date, death_date)
+    )
+    candidate_explicitly_dated = bool(
+        candidate_quote_valid
+        and _date_context_has_explicit_recording_marker(candidate_context)
+        and _date_quote_is_in_source_header(date_quote, text_content)
+        and (not source["published_at"] or _contemporaneous_statement_date(candidate_date, candidate_precision, source["published_at"]))
+    )
+    candidate_contemporaneous = bool(
+        candidate_quote_valid
+        and _contemporaneous_statement_date(candidate_date, candidate_precision, source["published_at"])
+        and _date_quote_has_statement_context(candidate_context)
+    )
+    if (candidate_explicitly_dated or candidate_contemporaneous) and not candidate_rejected_after_death:
+        basis = "explicit_dated_recording" if candidate_explicitly_dated else "contemporaneous_source_quote"
+        date_evidence: dict[str, Any] = {
+            "basis": basis,
+            "quote": date_quote,
+            "source_url": source["url"],
+            "source_title": source["title"],
+            "source_publication_date": source["published_at"],
+        }
+        if candidate_explicitly_dated:
+            date_evidence["context"] = candidate_context
+            date_evidence["provenance"] = str(source["url"])
+        return candidate_date, candidate_precision, 0.95, date_evidence
+
+    statement_date, statement_precision, date_confidence, date_evidence = _source_fallback_date(source, death_date)
+    if candidate_date:
+        if candidate_rejected_after_death:
+            candidate_status = "rejected_after_death"
+            date_confidence = 0.0 if not statement_date else date_confidence
+        elif candidate_quote_valid:
+            candidate_status = "unverified_retrospective_candidate"
+            if not statement_date:
+                date_confidence = min(date_confidence, 0.4)
+        else:
+            candidate_status = "unverified_extraction_candidate"
+            if not statement_date:
+                date_confidence = min(date_confidence, 0.4)
+        verified_source_date_evidence = date_evidence
+        date_evidence = {
+            **(verified_source_date_evidence if statement_date else {}),
+            "status": candidate_status if not statement_date else "verified_source_date_with_unverified_extraction_candidate",
+            "candidate_status": candidate_status,
+            "candidate_date": candidate_date,
+            "candidate_precision": candidate_precision,
+            "candidate_evidence": date_quote,
+            "verified_source_date_evidence": verified_source_date_evidence,
+            "source_url": source["url"],
+            "source_publication_date": source["published_at"],
+        }
+    if statement_date and death_date and not is_not_after(statement_date, death_date):
+        date_evidence = {
+            "status": "rejected_after_death", "candidate_date": statement_date,
+            "death_date": death_date, "prior_evidence": date_evidence,
+        }
+        statement_date, statement_precision, date_confidence = None, "unknown", 0.0
+    return statement_date, statement_precision if statement_date else "unknown", date_confidence, date_evidence
 
 
 def _date_evidence_matches(value: str, precision: str, evidence: str) -> bool:
@@ -694,7 +1137,24 @@ def _date_evidence_matches(value: str, precision: str, evidence: str) -> bool:
         )
     day = date.fromisoformat(parsed)
     numeric_forms = (day.strftime("%Y-%m-%d"), day.strftime("%d.%m.%Y"), day.strftime("%d/%m/%Y"), day.strftime("%Y/%m/%d"))
-    return any(form in evidence for form in numeric_forms)
+    if any(form in evidence for form in numeric_forms):
+        return True
+    month_names = {
+        1: ("january", "jan", "январ"), 2: ("february", "feb", "феврал"),
+        3: ("march", "mar", "март"), 4: ("april", "apr", "апрел"),
+        5: ("may", "май"), 6: ("june", "jun", "июн"),
+        7: ("july", "jul", "июл"), 8: ("august", "aug", "август"),
+        9: ("september", "sep", "sept", "сентябр"), 10: ("october", "oct", "октябр"),
+        11: ("november", "nov", "ноябр"), 12: ("december", "dec", "декабр"),
+    }
+    month_pattern = "|".join(re.escape(name) for name in month_names[day.month])
+    month_first = re.search(
+        rf"(?:{month_pattern})\s+{day.day}(?:st|nd|rd|th)?[,]?\s+{day.year}(?!\d)", evidence, re.IGNORECASE
+    )
+    day_first = re.search(
+        rf"(?<!\d){day.day}\s+(?:{month_pattern})[,]?\s+{day.year}(?:\s*(?:года|г\.?))?(?!\d)", evidence, re.IGNORECASE
+    )
+    return bool(month_first or day_first)
 
 
 def _legacy_speech_act(item: dict[str, Any]) -> str:
@@ -726,21 +1186,27 @@ def _persist_excluded_statement(
     item_number: int,
 ) -> None:
     quote = str(item.get("quote") or "").strip()
-    if not quote or not exact_quote_in_text(quote, fragment):
-        raise ValueError(f"Excluded statement quote is not an exact source-fragment quote: {quote[:120]!r}")
+    quote_type = str(item.get("quote_type") or "verbatim").strip().lower()
+    if not quote:
+        raise ValueError("Excluded statement requires evidence text")
+    if quote_type not in {"verbatim", "llm_verified_verbatim", "llm_paraphrase"}:
+        raise ValueError(f"Unsupported excluded-statement quote_type {quote_type!r}")
     parent_quote = " ".join(str(item.get("parent_quote") or quote).split())
     parent_context = " ".join(str(item.get("parent_context") or "").split())
-    if not exact_quote_in_text(parent_quote, fragment):
-        raise ValueError(f"Excluded parent quote is not an exact source-fragment quote: {parent_quote[:120]!r}")
-    if parent_context and not exact_quote_in_text(parent_context, fragment):
-        raise ValueError(f"Excluded parent context is not an exact source-fragment quote: {parent_context[:120]!r}")
+    if quote_type == "verbatim":
+        if not exact_quote_in_text(quote, fragment):
+            raise ValueError(f"Excluded statement quote is not an exact source-fragment quote: {quote[:120]!r}")
+        if not exact_quote_in_text(parent_quote, fragment):
+            raise ValueError(f"Excluded parent quote is not an exact source-fragment quote: {parent_quote[:120]!r}")
+        if parent_context and not exact_quote_in_text(parent_context, fragment):
+            raise ValueError(f"Excluded parent context is not an exact source-fragment quote: {parent_context[:120]!r}")
     speech_act = _legacy_speech_act(item)
     if speech_act not in EXCLUDED_SPEECH_ACTS:
         raise ValueError(f"Excluded statement has unsupported speech_act {speech_act!r}")
     attribution = str(item.get("attribution") or "unclear").strip().lower()
     if attribution not in {"self", "interview_answer", "other", "unclear"}:
         attribution = "unclear"
-    span = find_quote_span(quote, str(source["text_content"]), chunk_start)
+    span = find_quote_span(quote, str(source["text_content"]), chunk_start) if quote_type == "verbatim" else None
     locator = str(item.get("locator") or "").strip()
     if not locator or locator.casefold() == "unknown":
         locator = f"characters {span[0]}-{span[1]}" if span else f"fragment characters {chunk_start}-{chunk_start + len(fragment)}"
@@ -900,17 +1366,33 @@ def _extract_source_worker(
                 reasoning_effort=client.settings.get("extractReasoningEffort"),
                 chat_template_kwargs=client.settings.get("extractChatTemplateKwargs"),
             )
-            chunks.append(
-                {
-                    "chunk_start": chunk_start,
-                    "chunk_end": chunk_end,
-                    "fragment": fragment,
-                    "user": user,
-                    "value": response.value,
-                    "raw": response.raw,
-                    "model": response.model,
-                }
+            quote_check = _repair_unmatched_extraction_quotes(
+                response.value, fragment, person_name, client,
             )
+            chunk_result = {
+                "chunk_start": chunk_start,
+                "chunk_end": chunk_end,
+                "fragment": fragment,
+                "user": user,
+                "value": quote_check["value"],
+                "raw": response.raw,
+                "model": response.model,
+            }
+            if quote_check.get("request_json") is not None:
+                chunk_result.update({
+                    "quote_check_request": quote_check["request_json"],
+                    "quote_check_response": quote_check.get("response_raw"),
+                    "quote_check_model": quote_check.get("model") or client.model,
+                    "quote_check_prompt_version": quote_check["prompt_version"],
+                    "quote_check_error": quote_check.get("error"),
+                })
+            chunks.append(chunk_result)
+            if quote_check.get("error"):
+                return {
+                    "outside_period": False,
+                    "chunks": chunks,
+                    "error": str(quote_check["error"]),
+                }
     except (LLMError, ValueError, OSError) as exc:
         return {"outside_period": False, "chunks": chunks, "error": str(exc)}
     return {"outside_period": False, "chunks": chunks, "error": None}
@@ -941,6 +1423,19 @@ def _persist_extraction_result(
                request_json, response_raw, status, created_at) VALUES (?, 'extract', ?, ?, ?, ?, ?, 'complete', ?)""",
             (run["id"], source["id"], prompt_version, chunk["model"], chunk["user"], chunk["raw"], utc_now()),
         )
+        if chunk.get("quote_check_request") is not None:
+            quote_check_error = chunk.get("quote_check_error")
+            connection.execute(
+                """INSERT INTO prompt_runs(run_id, operation, subject_id, prompt_version, model,
+                   request_json, response_raw, status, error, created_at)
+                   VALUES (?, 'extract_quote_verification', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run["id"], source["id"], chunk["quote_check_prompt_version"],
+                    chunk.get("quote_check_model") or client.model, chunk["quote_check_request"],
+                    chunk.get("quote_check_response"), "failed" if quote_check_error else "complete",
+                    quote_check_error, utc_now(),
+                ),
+            )
         for excluded_number, excluded_item in enumerate(chunk["value"].get("excluded_statements", []), start=1):
             if isinstance(excluded_item, dict):
                 _persist_excluded_statement(
@@ -953,9 +1448,12 @@ def _persist_extraction_result(
             summary = str(item.get("summary") or "").strip()
             quote = str(item.get("quote") or "").strip()
             attribution = str(item.get("attribution") or "unclear").strip().lower()
+            quote_type = str(item.get("quote_type") or "verbatim").strip().lower()
             if not summary or not quote or attribution not in {"self", "interview_answer"}:
                 continue
-            if not exact_quote_in_text(quote, fragment):
+            if quote_type not in {"verbatim", "llm_verified_verbatim", "llm_paraphrase"}:
+                raise ValueError(f"Unsupported forecast quote_type {quote_type!r}")
+            if quote_type == "verbatim" and not exact_quote_in_text(quote, fragment):
                 raise ValueError(f"Atomic forecast quote is not an exact source-fragment quote: {quote[:120]!r}")
             parent_statement_id = str(item.get("parent_statement_id") or f"legacy-{item_number}").strip()
             parent_quote = " ".join(str(item.get("parent_quote") or quote).split())
@@ -967,10 +1465,11 @@ def _persist_extraction_result(
                 raise ValueError(f"Invalid atomic component index in extraction item {item_number}") from exc
             if not parent_statement_id or not parent_quote or not atomic_id or atomic_index < 1:
                 raise ValueError(f"Invalid parent or atomic metadata in extraction item {item_number}")
-            if not exact_quote_in_text(parent_quote, fragment):
-                raise ValueError(f"Parent statement quote is not an exact source-fragment quote: {parent_quote[:120]!r}")
-            if parent_context and not exact_quote_in_text(parent_context, fragment):
-                raise ValueError(f"Parent context is not an exact source-fragment quote: {parent_context[:120]!r}")
+            if quote_type == "verbatim":
+                if not exact_quote_in_text(parent_quote, fragment):
+                    raise ValueError(f"Parent statement quote is not an exact source-fragment quote: {parent_quote[:120]!r}")
+                if parent_context and not exact_quote_in_text(parent_context, fragment):
+                    raise ValueError(f"Parent context is not an exact source-fragment quote: {parent_context[:120]!r}")
             dependencies = item.get("dependencies") or []
             if not isinstance(dependencies, list):
                 raise ValueError(f"Dependencies for extraction item {item_number} must be an array")
@@ -1012,60 +1511,9 @@ def _persist_extraction_result(
             death_date = person_row["death_date"] if person_row else None
             candidate_date, candidate_precision = parse_date(item.get("statement_date") or item.get("forecast_date"))
             date_quote = str(item.get("date_evidence") or "").strip()
-            statement_date: str | None = None
-            statement_precision = "unknown"
-            date_confidence = 0.0
-            candidate_quote_valid = bool(
-                candidate_date and date_quote
-                and exact_quote_in_text(date_quote, str(source["text_content"]))
-                and _date_evidence_matches(candidate_date, candidate_precision, date_quote)
+            statement_date, statement_precision, date_confidence, date_evidence_value = _resolve_statement_date_candidate(
+                source, candidate_date, candidate_precision, date_quote, death_date
             )
-            candidate_rejected_after_death = bool(
-                candidate_date and death_date and not is_not_after(candidate_date, death_date)
-            )
-            candidate_contemporaneous = bool(
-                candidate_quote_valid
-                and _contemporaneous_statement_date(candidate_date, candidate_precision, source["published_at"])
-                and _date_quote_has_statement_context(date_quote)
-            )
-            if candidate_contemporaneous and not candidate_rejected_after_death:
-                statement_date, statement_precision, date_confidence = candidate_date, candidate_precision, 0.95
-                date_evidence_value: dict[str, Any] = {
-                    "basis": "contemporaneous_source_quote", "quote": date_quote,
-                    "source_url": source["url"], "source_publication_date": source["published_at"],
-                }
-            else:
-                statement_date, statement_precision, date_confidence, date_evidence_value = _source_fallback_date(source, death_date)
-                if candidate_date:
-                    if candidate_rejected_after_death:
-                        candidate_status = "rejected_after_death"
-                        date_confidence = 0.0 if not statement_date else date_confidence
-                    elif candidate_quote_valid:
-                        candidate_status = "unverified_retrospective_candidate"
-                        if not statement_date:
-                            date_confidence = min(date_confidence, 0.4)
-                    else:
-                        candidate_status = "unverified_extraction_candidate"
-                        if not statement_date:
-                            date_confidence = min(date_confidence, 0.4)
-                    verified_source_date_evidence = date_evidence_value
-                    date_evidence_value = {
-                        **(verified_source_date_evidence if statement_date else {}),
-                        "status": candidate_status if not statement_date else "verified_source_date_with_unverified_extraction_candidate",
-                        "candidate_status": candidate_status,
-                        "candidate_date": candidate_date, "candidate_precision": candidate_precision,
-                        "candidate_evidence": date_quote,
-                        "verified_source_date_evidence": verified_source_date_evidence,
-                        "source_url": source["url"], "source_publication_date": source["published_at"],
-                    }
-            if statement_date and death_date and not is_not_after(statement_date, death_date):
-                date_evidence_value = {
-                    "status": "rejected_after_death", "candidate_date": statement_date,
-                    "death_date": death_date, "prior_evidence": date_evidence_value,
-                }
-                statement_date, statement_precision, date_confidence = None, "unknown", 0.0
-            if not statement_date:
-                statement_precision = "unknown"
             statement_interval = date_interval(statement_date) if statement_date else None
             window_start = date.fromisoformat(run["period_start"])
             window_end = date.fromisoformat(run["period_end"])
@@ -1083,7 +1531,7 @@ def _persist_extraction_result(
                 deadline,
                 horizon,
             )
-            source_span = find_quote_span(quote, source["text_content"], chunk_start)
+            source_span = find_quote_span(quote, source["text_content"], chunk_start) if quote_type == "verbatim" else None
             if source_span:
                 source_start, source_end = source_span
                 if source["extractor"] in {"pdftotext", "pypdf"}:
@@ -1105,7 +1553,7 @@ def _persist_extraction_result(
             ).fetchone()
             if exists:
                 continue
-            parent_span = find_quote_span(parent_quote, source["text_content"], chunk_start)
+            parent_span = find_quote_span(parent_quote, source["text_content"], chunk_start) if quote_type == "verbatim" else None
             if parent_span:
                 parent_start, parent_end = parent_span
                 group_locator = f"characters {parent_start}-{parent_end}"
@@ -1376,3 +1824,118 @@ class StreamingExtractor:
     def close(self) -> None:
         if not self.closed:
             self.finish()
+
+
+def redate_stage(connection: sqlite3.Connection, run: sqlite3.Row) -> tuple[int, int]:
+    """Revalidate stored date candidates and explicit recording dates without an LLM."""
+    rows = connection.execute(
+        """SELECT m.*, s.url, s.title, s.published_at, s.published_precision, s.spoken_at,
+           s.spoken_precision, s.spoken_date_confidence, s.spoken_date_evidence,
+           st.text_content, p.death_date
+           FROM forecast_mentions m JOIN sources s ON s.id=m.source_id
+           LEFT JOIN source_texts st ON st.source_id=s.id
+           JOIN people p ON p.id=m.person_id WHERE m.run_id=? ORDER BY m.created_at, m.id""",
+        (run["id"],),
+    ).fetchall()
+    changed = 0
+    verified = 0
+    connection.execute("SAVEPOINT redate_run")
+    try:
+        for row in rows:
+            stored_evidence = json_value(row["date_evidence"], {})
+            if not isinstance(stored_evidence, dict):
+                stored_evidence = {}
+            candidate_date = None
+            candidate_precision = "unknown"
+            date_quote = ""
+            if stored_evidence.get("candidate_date"):
+                candidate_date, candidate_precision = parse_date(stored_evidence.get("candidate_date"))
+                candidate_precision = str(stored_evidence.get("candidate_precision") or candidate_precision)
+                date_quote = str(stored_evidence.get("candidate_evidence") or "").strip()
+            elif row["statement_date"] and row["date_confidence"] >= 0.8:
+                candidate_date = str(row["statement_date"])
+                candidate_precision = str(row["statement_date_precision"] or "unknown")
+                date_quote = str(stored_evidence.get("quote") or "").strip()
+            if not candidate_date:
+                candidate_date, candidate_precision, date_quote = _direct_statement_date_from_source_text(
+                    str(row["text_content"] or "")
+                )
+
+            statement_date, statement_precision, date_confidence, date_evidence = _resolve_statement_date_candidate(
+                row, candidate_date, candidate_precision, date_quote, row["death_date"]
+            )
+            deadline_date = normalize_deadline_date(
+                statement_date if date_confidence >= 0.8 else None,
+                statement_precision if date_confidence >= 0.8 else "unknown",
+                str(row["deadline"] or ""),
+                str(row["horizon"] or ""),
+            )
+            extraction = json_value(row["extraction_json"], {})
+            if not isinstance(extraction, dict):
+                extraction = {}
+            extraction.update({
+                "statement_date": statement_date,
+                "statement_date_precision": statement_precision,
+                "forecast_date": statement_date,
+                "date_precision": statement_precision,
+                "date_confidence": date_confidence,
+                "date_evidence": date_evidence,
+                "deadline_date": deadline_date,
+            })
+            old_values = (
+                row["forecast_date"], row["date_precision"], row["statement_date"],
+                row["statement_date_precision"], float(row["date_confidence"] or 0),
+                row["date_evidence"], row["deadline_date"], row["extraction_json"],
+            )
+            new_values = (
+                statement_date, statement_precision, statement_date, statement_precision,
+                float(date_confidence), json.dumps(date_evidence, ensure_ascii=False),
+                deadline_date, json.dumps(extraction, ensure_ascii=False),
+            )
+            if old_values != new_values:
+                changed += 1
+            if date_confidence >= 0.8 and statement_date:
+                verified += 1
+            connection.execute(
+                """UPDATE forecast_mentions SET forecast_date=?, date_precision=?, statement_date=?,
+                   statement_date_precision=?, date_confidence=?, date_evidence=?, deadline_date=?, extraction_json=?
+                   WHERE id=?""",
+                (*new_values, row["id"]),
+            )
+
+        from .dedup import _first_confirmed
+
+        roots = connection.execute(
+            """SELECT DISTINCT f.canonical_id FROM forecasts f
+               JOIN forecast_members fm ON fm.forecast_id=f.id
+               JOIN forecast_mentions m ON m.id=fm.mention_id WHERE m.run_id=?""",
+            (run["id"],),
+        ).fetchall()
+        for item in roots:
+            root_id = str(item["canonical_id"])
+            first_date, precision, confidence, evidence = _first_confirmed(connection, root_id)
+            connection.execute(
+                """UPDATE forecast_members SET first_mention_date=?, date_precision=?,
+                   earliest_verified_statement_date=?, date_confidence=?, date_evidence=? WHERE forecast_id=?""",
+                (first_date, precision, first_date, confidence, evidence, root_id),
+            )
+            root = connection.execute("SELECT deadline FROM forecasts WHERE id=?", (root_id,)).fetchone()
+            dated_deadline = connection.execute(
+                """SELECT m.deadline_date FROM forecast_members fm JOIN forecast_mentions m ON m.id=fm.mention_id
+                   WHERE fm.forecast_id=? AND m.date_confidence>=0.8 AND m.deadline_date IS NOT NULL
+                   ORDER BY m.statement_date, m.created_at LIMIT 1""",
+                (root_id,),
+            ).fetchone()
+            normalized_deadline = (
+                dated_deadline["deadline_date"] if dated_deadline
+                else normalize_deadline_date(None, None, str(root["deadline"] or "")) if root else None
+            )
+            connection.execute("UPDATE forecasts SET deadline_date=? WHERE id=?", (normalized_deadline, root_id))
+        connection.execute("RELEASE SAVEPOINT redate_run")
+        connection.commit()
+    except Exception:
+        connection.execute("ROLLBACK TO SAVEPOINT redate_run")
+        connection.execute("RELEASE SAVEPOINT redate_run")
+        connection.rollback()
+        raise
+    return changed, verified
